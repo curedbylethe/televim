@@ -5772,8 +5772,8 @@ fn preempt_key(
             return Some(false);
         }
         match key.code {
-            KeyCode::Char('h') => ui.update.move_choice(Choice::Later),
-            KeyCode::Char('l') => ui.update.move_choice(Choice::Update),
+            KeyCode::Char('h') => ui.update.move_choice(Choice::Update),
+            KeyCode::Char('l') => ui.update.move_choice(Choice::Later),
             KeyCode::Enter | KeyCode::Esc => {
                 if key.code == KeyCode::Esc {
                     ui.update.move_choice(Choice::Later);
