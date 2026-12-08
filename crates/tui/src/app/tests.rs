@@ -3808,7 +3808,7 @@ fn update_offer_defaults_to_later_and_answers_only_after_confirmation() {
     );
 
     run_command_line(&mut app, "update");
-    app.handle_key(press(KeyCode::Char('l')));
+    app.handle_key(press(KeyCode::Char('h')));
     app.handle_key(press(KeyCode::Enter));
     assert_eq!(
         app.take_action(),
@@ -3827,6 +3827,86 @@ fn update_offer_defaults_to_later_and_answers_only_after_confirmation() {
             available: "0.9.0".to_owned(),
         }))
     );
+}
+
+#[test]
+fn update_offer_h_and_l_select_the_button_in_that_direction() {
+    use crate::state::update::Action as UpdateAction;
+
+    fn offer_open(installed: &str, available: &str) -> App {
+        let mut app = App::mock();
+        app.ui.update.available(installed, available);
+        assert!(app.ui.update.open());
+        app
+    }
+    fn failed_offer(installed: &str, available: &str) -> App {
+        let mut app = App::mock();
+        app.ui.update.available(installed, available);
+        assert!(app.update_begin_apply(available));
+        app.update_failed("download failed; nothing was installed.".to_owned());
+        app
+    }
+    fn installed_offer(installed: &str, available: &str) -> App {
+        let mut app = App::mock();
+        app.ui.update.available(installed, available);
+        assert!(app.update_begin_apply(available));
+        app.update_installed(available);
+        app
+    }
+    let available = "0.9.0";
+
+    // Available: left [ Update ] applies, right [ Later ] postpones.
+    for (key, expected) in [
+        (
+            KeyCode::Char('h'),
+            UpdateAction::Apply {
+                available: available.to_owned(),
+            },
+        ),
+        (
+            KeyCode::Char('l'),
+            UpdateAction::Later {
+                available: available.to_owned(),
+            },
+        ),
+    ] {
+        let mut app = offer_open("0.8.0", available);
+        app.handle_key(press(key));
+        app.handle_key(press(KeyCode::Enter));
+        assert_eq!(app.take_action(), Some(Action::Update(expected)));
+    }
+
+    // Failed: left [ Update ] retries, right [ Later ] closes.
+    for (key, expected) in [
+        (
+            KeyCode::Char('h'),
+            UpdateAction::Apply {
+                available: available.to_owned(),
+            },
+        ),
+        (
+            KeyCode::Char('l'),
+            UpdateAction::Later {
+                available: available.to_owned(),
+            },
+        ),
+    ] {
+        let mut app = failed_offer("0.8.0", available);
+        app.handle_key(press(key));
+        app.handle_key(press(KeyCode::Enter));
+        assert_eq!(app.take_action(), Some(Action::Update(expected)));
+    }
+
+    // Installed: left [ Restart ] asks to restart, right [ Later ] dismisses.
+    for (key, expected) in [
+        (KeyCode::Char('h'), UpdateAction::Restart),
+        (KeyCode::Char('l'), UpdateAction::InstalledLater),
+    ] {
+        let mut app = installed_offer("0.8.0", available);
+        app.handle_key(press(key));
+        app.handle_key(press(KeyCode::Enter));
+        assert_eq!(app.take_action(), Some(Action::Update(expected)));
+    }
 }
 
 #[test]
