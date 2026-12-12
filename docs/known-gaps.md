@@ -633,13 +633,10 @@ Real, and named so they are not mistaken for oversights:
   the listed image and document formats; it has no sticker path. The picker still
   needs account sticker lists, and no Normal-mode key is bound until it can send.
   `:stickers` is not a command in this build.
-- **Attachment upload does not resume after relaunch.** The retry path lives in
+- **Attachment upload does not resume after relaunch.** The upload source lives in
   app memory beside the failed placeholder. Restarting loses both; run `:attach`
   again. Cancellation stops the next local read, but a part already in flight can
   still reach Telegram.
-- **The attach surface sends no captions, albums or voice recordings.** It accepts
-  images and documents only. A caption can be added by editing the sent message;
-  albums and voice recording have no command here.
 - **Two attachment refusal sentences are not in the design sheet.** With no open
   conversation, `:attach` says `Open a conversation first: :attach sends to the
   chat on screen.` A failed `:save` copy says `save: could not write {path} —

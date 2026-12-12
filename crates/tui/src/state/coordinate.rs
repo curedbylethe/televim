@@ -1480,27 +1480,53 @@ pub(crate) fn handle_confirm(
                     &mut *ui,
                     Action::ImportSession { path: path.clone() },
                 ),
+                Some(ConfirmKind::RecordVoice { chat_id }) => {
+                    let chat_id = *chat_id;
+                    queue_action(outbox, ui, Action::StartRecording { chat_id });
+                    conversation.set_confirm(Some(ConfirmKind::Recording { chat_id }));
+                    return false;
+                }
+                Some(ConfirmKind::Recording { .. }) => return false,
+                Some(ConfirmKind::SendVoice { chat_id }) => {
+                    let chat_id = *chat_id;
+                    if conversation.sending.is_some() {
+                        // Keep the note and confirmation available until the send gate opens.
+                        return false;
+                    }
+                    let temp_id = conversation.queue_media_send(MediaKind::Voice, None);
+                    conversation.begin_send(temp_id);
+                    queue_action(outbox, ui, Action::SendVoice { chat_id, temp_id });
+                }
                 Some(ConfirmKind::Attach {
                     chat_id,
-                    path,
+                    paths,
                     kind,
+                    caption,
                 }) => {
-                    let (chat_id, path, kind) = (*chat_id, path.clone(), *kind);
+                    let (chat_id, paths, kind, caption) =
+                        (*chat_id, paths.clone(), *kind, caption.clone());
                     if conversation.sending.is_some() {
                         ui.flash("a message is already on its way");
                     } else {
                         let temp_id = conversation.queue_media_send(kind, None);
                         conversation.begin_send(temp_id);
-                        queue_action(
-                            &mut *outbox,
-                            &mut *ui,
+                        let action = if paths.len() == 1 && caption.is_empty() {
                             Action::SendAttachment {
                                 chat_id,
                                 temp_id,
-                                path,
+                                path: paths[0].clone(),
                                 kind,
-                            },
-                        );
+                            }
+                        } else {
+                            Action::SendMediaGroup {
+                                chat_id,
+                                temp_id,
+                                paths,
+                                kind,
+                                caption,
+                            }
+                        };
+                        queue_action(outbox, ui, action);
                     }
                     input.line.clear();
                 }
@@ -1561,7 +1587,19 @@ pub(crate) fn handle_confirm(
             ui.set_mode(Mode::Normal);
             return change;
         }
+        KeyCode::Enter => {
+            if let Some(ConfirmKind::Recording { chat_id }) = conversation.confirm {
+                queue_action(outbox, ui, Action::StopRecording);
+                conversation.set_confirm(Some(ConfirmKind::SendVoice { chat_id }));
+            }
+        }
         KeyCode::Char('n') | KeyCode::Esc => {
+            if matches!(
+                conversation.confirm,
+                Some(ConfirmKind::Recording { .. } | ConfirmKind::SendVoice { .. })
+            ) {
+                queue_action(outbox, ui, Action::CancelRecording);
+            }
             if conversation.confirm == Some(ConfirmKind::DiscardDraft) {
                 let chat_id = conversation.conversation.window.chat_id;
                 resume_draft(drafts, conversation, input, chat_id);
@@ -3657,15 +3695,16 @@ pub(crate) fn run_command(
                 ui.set_status(ATTACH_USAGE.to_owned());
             } else if !conversation.has_conversation() {
                 ui.flash(ATTACH_NEEDS_CONVERSATION);
-            } else if let Some(kind) = attach_kind(path) {
-                ui.set_mode(Mode::Confirm);
-                conversation.set_confirm(Some(ConfirmKind::Attach {
-                    chat_id: conversation.conversation.window.chat_id,
-                    path: path.into(),
-                    kind,
-                }));
+            } else if path == "--voice" && conversation.sending.is_some() {
+                ui.flash("a message is already on its way");
             } else {
-                ui.flash(ATTACH_KINDS);
+                match parse_attachment(conversation.conversation.window.chat_id, path) {
+                    Ok(prompt) => {
+                        ui.set_mode(Mode::Confirm);
+                        conversation.set_confirm(Some(prompt));
+                    }
+                    Err(reason) => ui.flash(reason),
+                }
             }
             false
         }
@@ -4738,6 +4777,79 @@ pub(crate) fn handle_normal(
         ),
         _ => false,
     }
+}
+
+fn attachment_arg(args: &str) -> Result<(&str, &str), &'static str> {
+    if let Some(quoted) = args.strip_prefix('"') {
+        let (value, rest) = quoted.split_once('"').ok_or(ATTACH_USAGE)?;
+        if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
+            return Err(ATTACH_USAGE);
+        }
+        return Ok((value, rest.trim_start()));
+    }
+    let (value, rest) = args.split_once(char::is_whitespace).unwrap_or((args, ""));
+    Ok((value, rest.trim_start()))
+}
+
+fn parse_attachment(chat_id: i64, args: &str) -> Result<ConfirmKind, &'static str> {
+    const ALBUM_USAGE: &str = "Albums need 2–10 images or 2–10 documents.";
+    if args == "--voice" {
+        return Ok(ConfirmKind::RecordVoice { chat_id });
+    }
+    let (first, rest) = attachment_arg(args)?;
+    let mut paths = Vec::new();
+    let mut remaining = rest;
+    if first == "--album" {
+        while !remaining.is_empty() && remaining.split_whitespace().next() != Some("--caption") {
+            if paths.len() == 10 {
+                return Err(ALBUM_USAGE);
+            }
+            let (path, rest) = attachment_arg(remaining)?;
+            paths.push(path);
+            remaining = rest;
+        }
+        if paths.len() < 2 {
+            return Err(ALBUM_USAGE);
+        }
+    } else if args.starts_with('"') {
+        paths.push(first);
+    } else {
+        // Unquoted single paths have always allowed spaces.
+        if matches!(first, "--voice" | "--caption") || args.ends_with(" --caption") {
+            return Err(ATTACH_USAGE);
+        }
+        let (path, flags) = args.split_at(args.find(" --caption ").unwrap_or(args.len()));
+        paths.push(path.trim_end());
+        remaining = flags.trim_start();
+    }
+    let caption = if remaining.is_empty() {
+        ""
+    } else {
+        let (flag, text) = attachment_arg(remaining)?;
+        if flag != "--caption" || !text.starts_with('"') {
+            return Err(ATTACH_USAGE);
+        }
+        let (caption, rest) = attachment_arg(text)?;
+        if caption.trim().is_empty() || !rest.is_empty() {
+            return Err(ATTACH_USAGE);
+        }
+        if caption.chars().count() > 1024 {
+            return Err("Captions can contain at most 1024 characters.");
+        }
+        caption
+    };
+    let kind = attach_kind(paths[0]).ok_or(ATTACH_KINDS)?;
+    for path in &paths[1..] {
+        if attach_kind(path).ok_or(ATTACH_KINDS)? != kind {
+            return Err(ALBUM_USAGE);
+        }
+    }
+    Ok(ConfirmKind::Attach {
+        chat_id,
+        paths: paths.into_iter().map(Into::into).collect(),
+        kind,
+        caption: caption.into(),
+    })
 }
 
 /// Classifies the attachment extensions this command can send.

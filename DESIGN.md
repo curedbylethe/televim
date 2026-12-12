@@ -208,7 +208,7 @@ has one cell height and the reader chose the cell.
   `MODE_LABEL_WIDTH = 9` — the widest label is `NORMAL`, and a `Confirm` never
   shares the row with a hint, so it is one number rather than a case per label.
   `ASSUMED_WIDTH = 80` — every hint must fit an 80-column terminal less the
-  label and its gap, which leaves 71. `ALL_HINTS` is the array of all twenty-two,
+  label and its gap, which leaves 71. `ALL_HINTS` is the array of all twenty-three,
   and a test iterates it, so a hint left out of the array is a hint the check
   never sees. **A hint that does not fit fails the build; the fix is a shorter
   sentence, not a wider budget.**
@@ -236,8 +236,8 @@ has one cell height and the reader chose the cell.
 
 ### The hint rows
 
-`ALL_HINTS` is the array a test iterates: twenty-two entries, the sign-in and
-passphrase rows among them. The model's `HINT` draws twenty-three, among them the contacts
+`ALL_HINTS` is the array a test iterates: twenty-three entries, the sign-in and
+passphrase rows among them. The model's `HINT` draws twenty-four, among them the contacts
 and archived lists' key help, neither of which the build draws
 (below). These are the rows the screens
 above reach, verbatim, with the width each one measures. The width is
@@ -256,6 +256,7 @@ authority: the numbers below were re-measured from it.
 | the forward picker is up | `VISUAL  j/k: choose  ⏎: forward  Esc: cancel` | 44 |
 | a deletion is confirmed | ` y: delete  n/Esc: cancel` | 24 |
 | the bar holds a draft, not focused | ` ⏎ draft — i to continue, :discard` | 41 |
+| typing `:attach` | `:attach <path> or --album <paths> [--caption "text"] · --voice` | 62 |
 | the line is being typed in | ` ⏎: send  ^J: newline  shift+⏎: newline where supported` | 55 |
 | a `:shortcode` is being completed | ` ⇥/⏎: pick  ↑/↓: choose  Esc: close` | 35 |
 | the line's own Normal mode | ` i/a: ins  w/b/e  x: del  dw/cc  p: paste  gg/G: ends  ⏎: send  Esc` | 67 |
@@ -756,8 +757,14 @@ code.
 | `That message is no longer available.` | `gd` on a reply whose target the client does not hold at all | `JUMP_UNAVAILABLE` |
 | `attach image vacation.jpg? (y/n)` | `:attach <path>` on an image: a screen-wide confirmation naming the kind and the file's name, not its path | `attachCmd` |
 | `attach file report.pdf? (y/n)` | ditto on a document, which is the kind `[file]` stands for | `attachCmd` |
-| `Only images and documents can be sent: jpg, png, webp, pdf, docx, txt.` | `:attach` on anything else: a refusal that names the supported kinds, before any question | `ATTACH_KINDS` |
-| `Attach what? :attach <path> sends an image or a document.` | `:attach` with no path | `ATTACH_USAGE` |
+| `Files: jpg, png, webp, pdf, docx, txt. Record with :attach --voice.` | `:attach` on anything else: a refusal that names the supported kinds, before any question | `ATTACH_KINDS` |
+| `:attach <path> or --album <paths> [--caption "text"] · --voice` | Missing arguments or malformed quotes repeat the hint. | `ATTACH_USAGE` |
+| `attach file report.pdf with caption? (y/n)` | A caption is present. The question keeps its text private. | `attachCmd` |
+| `attach 2 images as album? (y/n)` | An album names the count and kind. Documents use `files`. | `attachCmd` |
+| `Albums need 2–10 images or 2–10 documents.` | The count or mix is invalid. | `ALBUM_USAGE` |
+| `record voice note? (y/n)` | Ask before opening the microphone. | `attachCmd` |
+| `Recording voice note · Enter stop · Esc cancel` | Recording owns the status line and keyboard. | `statusText` |
+| `send voice note? (y/n)` | Ask before sending the stopped recording. | `keyIn` |
 | `opening image in the viewer…` | `o` or `:open` on media on hand; the `…` is the hand-off to the viewer, as everywhere else | `openMedia` |
 | `saved image to ~/Pictures/scan.png` | `:save <path>` on media on hand, echoing the path as typed | `saveMedia` |
 | `Save where? :save <path> copies the media to that path.` | `:save` with no path | `SAVE_USAGE` |
@@ -989,11 +996,10 @@ control. The token is a status like the download's, so it takes that token's pla
 row's width is measured with it. It is gone when the note ends or is stopped. The
 browser demo has no audio and never draws it.
 
-**An upload draws the same token.** `:attach` sends an image or a document, and the
-message that appears is the kind's own placeholder, `[image]` or `[file]`: the
-placeholder is the message's whole text, so a settled upload is an ordinary media
-message and needs no second path for search, yank or reply. While the file moves,
-the last row carries the download's token beside the placeholder, in `text-dim`:
+**An upload draws the same token.** A caption replaces the `[image]` or
+`[file]` placeholder when the upload settles. A recorded voice note uses `[voice]`. Search,
+yank and reply read the same body that the conversation shows. While the upload
+runs, the last row carries the download's token beside the body, in `text-dim`.
 
 | State | The last row |
 | :---- | :----------- |
@@ -1010,7 +1016,7 @@ moving, in either direction. The reason for keeping `[sending…]` beside it is 
 the two say different things: `[sending…]` is the message's status, which an upload
 shares with every text message, and the token is the transfer's progress, which
 only a file has. The token is not text, so it is never in a yank, a reply's quote
-or a search; the bare placeholder is. It joins the trailing note's width before the
+or a search. The caption or placeholder is. It joins the trailing note's width before the
 text is broken, as the note itself does, so a row too narrow for both puts the token
 and the note on a row of their own, below the placeholder, and the placeholder never
 moves. A settled upload shows no receipt until the peer answers, so its row is the
@@ -1495,6 +1501,8 @@ gains a key, `d`, because three actions have no other home.
 | `:contacts` | — | no | lists the account's contacts; `⏎` opens the card |
 | `:discard` | the open conversation draft | yes | `draft discarded` |
 | `:attach <path>` | the open conversation | yes, naming the kind and the file | `attach image vacation.jpg? (y/n)` / `attach file report.pdf? (y/n)` |
+| `:attach --album <paths>` | the open conversation | yes, naming the count and kind | `attach 2 images as album? (y/n)` |
+| `:attach --voice` | the open conversation | before recording and before sending | `record voice note? (y/n)` / `send voice note? (y/n)` |
 | `:open` | the highlighted message | no | `opening image in the viewer…` |
 | `:save <path>` | the highlighted message | no | `saved image to {path}` |
 
@@ -1606,9 +1614,23 @@ and the file's name, not its path: the path is what the reader just typed, and t
 kind is the one fact they could not see from it. A kind other than an image or a
 document is refused before any question, with the supported kinds named in the
 sentence, because a refusal that only said no would leave the reader to guess which
-extensions work; an animated GIF, a video or a voice note is not sent from here. The
+extensions work; GIF, video and audio files are refused. The
 extension decides the kind, and the question captures its conversation, so `y` cannot
 send into a different one. `n` or `Esc` sends nothing.
+
+Append `--caption "text"` to a single path or an album. Captions must contain
+non-blank text and can contain at most 1024 Unicode characters. The confirmation adds
+`with caption`. An album takes 2–10 images or 2–10 documents. Quote paths that
+contain spaces, as in `:attach --album "first take.png" last.jpg`. One question
+covers the whole album. One placeholder shows progress for the album. When the upload settles, each item gets its own message.
+Only the first carries the caption.
+
+`:attach --voice` refuses to start during an upload. If the send queue becomes
+busy after recording, the send question stays open so the note can still be sent.
+Otherwise, `:attach --voice` asks before recording. Press `y` to start. While recording,
+`Esc` discards the note and `Enter` stops recording and asks whether to send.
+Only a second `y` creates an outgoing row. The design model simulates these
+steps without using a microphone.
 
 `:open` is the command form of `o` and behaves as `o` does: media on hand opens in
 the viewer, and a failed upload is tried again, which is what `(o retries)` on its
@@ -1620,12 +1642,14 @@ running, or a file that is not here. A refusal is a `flash`, so it ranks below t
 reason a failed message failed: with the cursor on a failed message the reader sees
 the failure, not the refusal, which is the ranking working and not a defect.
 
-Scenes: `attach` in the engine, thirteen frames at 80×24 on Ken Thompson's chat, each
+Scenes: `attach` in the engine, twenty-four frames at 80×24 on Ken Thompson's chat, each
 reached by the keys a reader presses: the image question, the document question, an
 unsupported kind refused, the row sent with no progress, an image and a file at 42%,
 the settled `[image]`, an upload cancelled with `Esc`, one that failed, `o` starting
 it again, `:open` refused on a text message, `:open` on a photo, and `:save` with its
-path echoed. A path opening with `!` stands in for an upload that fails, as it does
+path echoed. The remaining frames show the attachment hint, a caption, an album
+question, upload and settled album, a mixed album refusal and the five voice recording states.
+A path opening with `!` stands in for an upload that fails, as it does
 for a failed search, so the failure sentence has a frame to be seen in. Where the
 build and this model disagree, the build is the authority.
 

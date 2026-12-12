@@ -73,6 +73,14 @@ impl DemoSimulator {
             Action::Update(update::Action::InstalledLater) => {
                 vec![Self::status("No update is installed in the offline demo.")]
             }
+            Action::SendMediaGroup { temp_id, .. } | Action::SendVoice { temp_id, .. } => {
+                vec![Effect::AttachmentUnavailable {
+                    temp_id: Some(temp_id),
+                }]
+            }
+            Action::StartRecording { .. } | Action::StopRecording | Action::CancelRecording => {
+                vec![Effect::AttachmentUnavailable { temp_id: None }]
+            }
             Action::SendAttachment {
                 chat_id,
                 temp_id,

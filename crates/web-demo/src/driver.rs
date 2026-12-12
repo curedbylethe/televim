@@ -289,6 +289,17 @@ impl Driver {
                 }
                 self.app.flash(reason);
             }
+            Effect::AttachmentUnavailable { temp_id } => {
+                self.app.cancel_recording();
+                if let Some(id) = temp_id {
+                    self.app.end_send(id);
+                    let _ = self.app.apply_update(&UpdateEvent::MessagesDeleted {
+                        message_ids: vec![id],
+                    });
+                }
+                self.app
+                    .flash("Captions, albums and recording require the native app.");
+            }
             Effect::RequestFilePicker {
                 chat_id,
                 temp_id,

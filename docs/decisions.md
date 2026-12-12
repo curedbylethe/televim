@@ -2187,3 +2187,14 @@ are in [`../AGENTS.md`](../AGENTS.md).
   2026-11-28 is refused locally until the list is updated. Nothing earlier here
   says what a `:` line may complete, so this adds the rule rather than superseding
   one. See [`product.md`](./product.md) and [`DESIGN.md`](../DESIGN.md).
+
+- **Why recording uses the playback stack and an in-memory upload:** the earlier
+  attachment decision excluded voice recording. The native client now opens
+  the default CPAL input only after confirmation, converts it to mono at 48 kHz
+  and encodes Ogg Opus on a worker. Reusing the installed codecs and device
+  layer avoids a separate FFmpeg installation. A five-minute limit bounds
+  capture. Cancellation discards the note without leaving a temporary file.
+  A second confirmation authorizes upload. The app keeps failed recordings
+  only in memory so retries cannot read a different file or outlive the account.
+  An album similarly has one confirmation and one retry source because Telegram
+  accepts the group in one request. The caption belongs to its first item.

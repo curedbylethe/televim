@@ -56,7 +56,7 @@ fn every_action_has_an_effect() {
     let mut actions = update_and_message_actions(chat_id, other_chat);
     actions.extend(search_actions(chat_id, peer_id));
     actions.extend(native_actions(chat_id, peer_id, sim.world.accounts[1].id));
-    assert_eq!(actions.len(), 37);
+    assert_eq!(actions.len(), 42);
     for action in actions {
         let effects = sim.dispatch(&app, action);
         assert!(!effects.is_empty(), "each action gets a result");
@@ -101,6 +101,20 @@ fn update_and_message_actions(chat_id: i64, other_chat: i64) -> Vec<Action> {
             temp_id: -2,
             path: PathBuf::from("/ignored"),
             kind: MediaKind::Photo,
+        },
+        Action::SendMediaGroup {
+            chat_id,
+            temp_id: -3,
+            paths: vec!["a.jpg".into(), "b.jpg".into()],
+            kind: MediaKind::Photo,
+            caption: "caption".into(),
+        },
+        Action::StartRecording { chat_id },
+        Action::StopRecording,
+        Action::CancelRecording,
+        Action::SendVoice {
+            chat_id,
+            temp_id: -4,
         },
         Action::CancelUpload { temp_id: -2 },
         Action::RetryUpload {

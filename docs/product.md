@@ -327,7 +327,7 @@ Working today:
   missing. An animated sticker is never decoded: a TGS or a WebM draws
   `[animated sticker]`, and `o` opens the cached file in the viewer.
   `stickers = "off"` (or `TELEVIM_STICKERS=off`) draws the token for
-  every sticker message and fetches nothing. `:attach` sends images and documents;
+  every sticker message and fetches nothing. `:attach` sends images, documents and voice notes;
   sticker sending and the sticker picker are not built. `graphics = "auto"` (or
   `TELEVIM_GRAPHICS`) places the picture with the kitty graphics protocol where
   the environment names kitty, ghostty or WezTerm; `kitty` forces it and `off`
@@ -393,8 +393,17 @@ Working today:
   highlighted message. `:save <path>` downloads a cache miss, then copies the
   attachment to that path and overwrites an existing destination. `:attach` and
   `:save` expand a leading `~` or `~/`.
-  `:attach` has no caption argument; edit the sent message to add a caption.
-  Albums and voice recordings have no send command.
+  Add a caption with `:attach trip.jpg --caption "First day"`. Use double quotes
+  around captions (up to 1,024 characters) and album paths that contain spaces.
+  `:attach --album "first day.jpg" beach.png --caption "Trip"` sends one album
+  of 2–10 images or 2–10 documents. The optional caption goes on the first item.
+  Progress and retry cover the whole album.
+  `:attach --voice` asks before opening the default microphone. Press `y` to
+  start, `Enter` to stop, then `y` to send. Press `Esc` to discard the note.
+  The terminal may need microphone permission. A reported loss of terminal
+  focus, lost input or the five-minute limit cancels capture and discards the note.
+  Stop before five minutes to keep it. Recordings stay in memory until sent or
+  dismissed, including during retries. Switching accounts or quitting drops them.
   `Space` on a voice message plays it in the program, with no viewer: a note in the
   cache starts at once, even offline, and one that is not is downloaded first. `Space`
   again pauses it and resumes it; `Space` on another voice message stops the first and
@@ -607,7 +616,7 @@ Working today:
   block, delete and report ask `y/n` first; the contacts list opens a person's
   card, which carries `rename`, `block`/`unblock` and `report` rows.
 - **Commands:** `:q`/`:quit`, `:chat <id>`, `:new <query>`, `:search <query>`,
-  `:pinned`, `:edits`, `:discard`, `:attach <path>`, `:open`, `:save <path>`,
+  `:pinned`, `:edits`, `:discard`, `:attach <path>`, `:attach --album`, `:attach --voice`, `:open`, `:save <path>`,
   `:date <ISO>`, `:settings`, `:update`, `:signin`, `:add-account`, `:retry`, `:reconnect`, `:unlock`,
   `:passphrase`, `:export-session <path>`, `:import-session <path>`, and the
   eight chat and contact actions above (`:archive`, `:archived`, `:block`, `:unblock`,

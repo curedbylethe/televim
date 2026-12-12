@@ -146,6 +146,39 @@ fn simulator_send_applies_sent_effect_to_app() {
 }
 
 #[wasm_bindgen_test]
+fn native_attachments_leave_no_pending_or_failed_message() {
+    let mut driver = Driver::new();
+    for command in [
+        r#":attach note.pdf --caption "draft""#,
+        ":attach --album a.jpg b.jpg",
+        ":attach --voice",
+    ] {
+        driver.app.ui.status.clear();
+        for ch in command.chars() {
+            driver.handle_key(TuiKeyEvent::new(TuiKeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        driver.handle_key(TuiKeyEvent::new(TuiKeyCode::Enter, KeyModifiers::NONE));
+        driver.handle_key(TuiKeyEvent::new(TuiKeyCode::Char('y'), KeyModifiers::NONE));
+        driver.tick();
+        assert_eq!(
+            driver.app.ui.status, "Captions, albums and recording require the native app.",
+            "{command}"
+        );
+        assert_eq!(driver.app.recording_chat(), None);
+        assert!(!driver.app.is_sending());
+        assert!(
+            driver
+                .app
+                .conversation
+                .conversation
+                .window
+                .iter()
+                .all(|message| message.id > 0)
+        );
+    }
+}
+
+#[wasm_bindgen_test]
 fn media_effects_keep_the_original_send_settlement() {
     let mut driver = Driver::new();
     let chat_id = driver.open_chat_id();

@@ -7,20 +7,23 @@
 use std::error::Error;
 use std::fmt;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
+use std::time::Duration;
 
+use grammers_client::media::{Attribute, InputMedia};
 use grammers_client::message::InputMessage;
+use grammers_client::session::types::PeerRef;
 use tokio::io::{AsyncRead, ReadBuf};
 
 use crate::client::Client;
 use crate::error::{FrameworkError, RequestError};
-use crate::media::{MediaKind, classify_message};
-use crate::reaction::reaction_counts;
-use crate::updates::{MessageInfo, message_info, pinned_flag};
+use crate::history::message_from_raw;
+use crate::media::MediaKind;
+use crate::updates::MessageInfo;
 
 impl Client {
     /// Uploads and sends a local photo or document to a conversation.
@@ -36,14 +39,130 @@ impl Client {
         progress: impl Fn(u64, u64) + Send,
         cancel: Arc<AtomicBool>,
     ) -> Result<MessageInfo, FrameworkError> {
-        let Some(peer) = self.peer_ref(peer_id) else {
-            tracing::warn!(
-                peer_id,
-                "an attachment was sent to a conversation that is not in the peer cache"
-            );
-            return Err(FrameworkError::UnknownPeer(peer_id));
-        };
+        self.send_media_group(peer_id, &[path.to_owned()], kind, "", progress, cancel)
+            .await?
+            .pop()
+            .ok_or_else(|| RequestError::Deserialize("missing attachment message".into()).into())
+    }
 
+    /// Sends one attachment or an album with a caption on the first item.
+    /// Only messages present in the returned updates are available.
+    pub async fn send_media_group(
+        &self,
+        peer_id: i64,
+        paths: &[PathBuf],
+        kind: MediaKind,
+        caption: &str,
+        mut progress: impl Fn(u64, u64) + Send,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<Vec<MessageInfo>, FrameworkError> {
+        validate_group(paths.len(), caption)?;
+        let peer = self
+            .peer_ref(peer_id)
+            .ok_or(FrameworkError::UnknownPeer(peer_id))?;
+        let (sizes, total) = attachment_sizes(paths, &cancel).await?;
+        let mut album = Vec::with_capacity(paths.len());
+        let mut offset = 0;
+        for (path, size) in paths.iter().zip(sizes) {
+            check_cancel(&cancel)?;
+            let file = tokio::fs::File::open(path)
+                .await
+                .map_err(|error| unreadable(path, &error))?;
+            let mut reader = ProgressReader::new(file, total, &mut progress, Arc::clone(&cancel));
+            reader.sent = offset;
+            let name = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let uploaded = self
+                .inner()
+                .upload_stream(&mut reader, size, name)
+                .await
+                .map_err(|error| map_upload_error(path, &error))?;
+            check_cancel(&cancel)?;
+            if paths.len() == 1 {
+                let input = InputMessage::new().text(caption);
+                let input = if sends_as_photo(kind) {
+                    input.photo(uploaded)
+                } else {
+                    input.file(uploaded)
+                };
+                return Ok(vec![self.send_single(peer_id, peer, input).await?]);
+            }
+            let media = InputMedia::new().caption(item_caption(album.len(), caption));
+            album.push(if sends_as_photo(kind) {
+                media.photo(uploaded)
+            } else {
+                media.file(uploaded)
+            });
+            offset += size as u64;
+        }
+
+        check_cancel(&cancel)?;
+        let messages = Box::pin(self.inner().send_album(peer, album))
+            .await
+            .map_err(|error| RequestError::from_invocation(&error))?;
+        self.flush_session();
+        Ok(messages
+            .into_iter()
+            .flatten()
+            .filter_map(|message| message_from_raw(&message.raw, peer_id))
+            .collect())
+    }
+
+    /// Sends an in-memory Ogg Opus recording with a duration in seconds.
+    pub async fn send_voice(
+        &self,
+        peer_id: i64,
+        bytes: &[u8],
+        duration: i32,
+        progress: impl Fn(u64, u64) + Send,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<MessageInfo, FrameworkError> {
+        let attribute = voice_attribute(bytes, duration)?;
+        let peer = self
+            .peer_ref(peer_id)
+            .ok_or(FrameworkError::UnknownPeer(peer_id))?;
+        check_cancel(&cancel)?;
+        let mut reader =
+            ProgressReader::new(bytes, bytes.len() as u64, progress, Arc::clone(&cancel));
+        let uploaded = self
+            .inner()
+            .upload_stream(&mut reader, bytes.len(), "voice.ogg".into())
+            .await
+            .map_err(|error| map_upload_error(Path::new("voice.ogg"), &error))?;
+        check_cancel(&cancel)?;
+        let input = InputMessage::new()
+            .mime_type("audio/ogg")
+            .document(uploaded)
+            .attribute(attribute);
+        self.send_single(peer_id, peer, input).await
+    }
+
+    async fn send_single(
+        &self,
+        peer_id: i64,
+        peer: PeerRef,
+        input: InputMessage,
+    ) -> Result<MessageInfo, FrameworkError> {
+        let message = Box::pin(self.inner().send_message(peer, input))
+            .await
+            .map_err(|error| RequestError::from_invocation(&error))?;
+        self.flush_session();
+        tracing::debug!(peer_id, message_id = message.id(), "sent an attachment");
+        message_from_raw(&message.raw, peer_id)
+            .ok_or_else(|| RequestError::Deserialize("invalid attachment message".into()).into())
+    }
+}
+
+async fn attachment_sizes(
+    paths: &[PathBuf],
+    cancel: &AtomicBool,
+) -> Result<(Vec<usize>, u64), FrameworkError> {
+    let mut sizes = Vec::with_capacity(paths.len());
+    let mut total = 0u64;
+    for path in paths {
+        check_cancel(cancel)?;
         let metadata = tokio::fs::metadata(path)
             .await
             .map_err(|error| unreadable(path, &error))?;
@@ -53,8 +172,7 @@ impl Client {
                 &io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"),
             ));
         }
-        let total = metadata.len();
-        let size = usize::try_from(total).map_err(|_| {
+        let size = usize::try_from(metadata.len()).map_err(|_| {
             unreadable(
                 path,
                 &io::Error::new(
@@ -63,46 +181,47 @@ impl Client {
                 ),
             )
         })?;
-        let file = tokio::fs::File::open(path)
-            .await
-            .map_err(|error| unreadable(path, &error))?;
-        let mut reader = ProgressReader::new(file, total, progress, cancel);
-        let name = path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let uploaded = self
-            .inner()
-            .upload_stream(&mut reader, size, name)
-            .await
-            .map_err(|error| map_upload_error(path, &error))?;
-        let input = if sends_as_photo(kind) {
-            InputMessage::new().photo(uploaded)
-        } else {
-            InputMessage::new().file(uploaded)
-        };
-        let message = Box::pin(self.inner().send_message(peer, input))
-            .await
-            .map_err(|error| FrameworkError::from(RequestError::from_invocation(&error)))?;
-
-        self.flush_session();
-
-        tracing::debug!(peer_id, message_id = message.id(), "sent an attachment");
-
-        let mut info = message_info(
-            message.id(),
-            peer_id,
-            message.text(),
-            message.date().timestamp(),
-            message.outgoing(),
-            message.reply_to_message_id(),
-            classify_message(&message.raw),
-        );
-        info.reactions = reaction_counts(&message.raw);
-        info.pinned = pinned_flag(&message.raw);
-
-        Ok(info)
+        total = total
+            .checked_add(metadata.len())
+            .ok_or(FrameworkError::InvalidUpload("attachments are too large"))?;
+        sizes.push(size);
     }
+
+    Ok((sizes, total))
+}
+
+fn check_cancel(cancel: &AtomicBool) -> Result<(), FrameworkError> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(FrameworkError::UploadAborted);
+    }
+    Ok(())
+}
+
+fn validate_group(count: usize, caption: &str) -> Result<(), FrameworkError> {
+    if !(1..=10).contains(&count) {
+        return Err(FrameworkError::InvalidUpload("select 1 to 10 attachments"));
+    }
+    let chars = caption.chars().count();
+    if chars > 1024 {
+        return Err(FrameworkError::TextTooLong { chars, limit: 1024 });
+    }
+    Ok(())
+}
+
+fn item_caption(index: usize, caption: &str) -> &str {
+    if index == 0 { caption } else { "" }
+}
+
+fn voice_attribute(bytes: &[u8], duration: i32) -> Result<Attribute, FrameworkError> {
+    if bytes.is_empty() || duration <= 0 {
+        return Err(FrameworkError::InvalidUpload(
+            "empty recording or invalid duration",
+        ));
+    }
+    Ok(Attribute::Voice {
+        duration: Duration::from_secs(duration.unsigned_abs().into()),
+        waveform: None,
+    })
 }
 
 fn unreadable(path: &Path, error: &io::Error) -> FrameworkError {
@@ -166,7 +285,7 @@ impl<S, F> ProgressReader<S, F> {
 impl<S, F> AsyncRead for ProgressReader<S, F>
 where
     S: AsyncRead + Unpin,
-    F: Fn(u64, u64),
+    F: FnMut(u64, u64),
 {
     fn poll_read(
         self: Pin<&mut Self>,
@@ -266,6 +385,56 @@ mod tests {
         assert!(matches!(
             map_upload_error(Path::new("payload"), &error),
             FrameworkError::UploadAborted
+        ));
+    }
+
+    #[test]
+    fn album_limits_and_caption_placement() {
+        assert!(validate_group(0, "").is_err());
+        assert!(validate_group(1, "").is_ok());
+        assert!(validate_group(10, &"é".repeat(1024)).is_ok());
+        assert!(validate_group(11, "").is_err());
+        assert!(validate_group(2, &"é".repeat(1025)).is_err());
+        assert_eq!(item_caption(0, "title"), "title");
+        assert_eq!(item_caption(1, "title"), "");
+    }
+
+    #[test]
+    fn voice_uses_telegram_voice_flag_and_seconds() {
+        use crate::tl::enums::DocumentAttribute;
+        assert!(voice_attribute(&[], 3).is_err());
+        assert!(voice_attribute(b"OggS", 0).is_err());
+        assert!(voice_attribute(b"OggS", -1).is_err());
+        let attribute = voice_attribute(b"OggS", 3).expect("voice recording");
+        assert!(matches!(DocumentAttribute::from(attribute),
+            DocumentAttribute::Audio(audio) if audio.voice && audio.duration == 3));
+    }
+
+    #[tokio::test]
+    async fn album_sizes_follow_selection_order_and_cover_all_files() {
+        let dir = tempfile::tempdir().expect("temporary album");
+        let paths = [dir.path().join("first"), dir.path().join("second")];
+        std::fs::write(&paths[0], b"abcd").expect("first file");
+        std::fs::write(&paths[1], b"abc").expect("second file");
+        let sizes = attachment_sizes(&paths, &AtomicBool::new(false))
+            .await
+            .expect("album sizes");
+        assert_eq!(sizes, (vec![4, 3], 7));
+    }
+
+    #[tokio::test]
+    async fn cancellation_after_final_read_blocks_send() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let progress = |sent, total| {
+            assert_eq!((sent, total), (7, 7));
+            cancel.store(true, Ordering::Relaxed);
+        };
+        let mut reader = ProgressReader::new(&b"abc"[..], 7, progress, Arc::clone(&cancel));
+        reader.sent = 4;
+        reader.read_exact(&mut [0; 3]).await.expect("last read");
+        assert!(matches!(
+            check_cancel(&cancel),
+            Err(FrameworkError::UploadAborted)
         ));
     }
 
