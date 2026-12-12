@@ -28,6 +28,9 @@ pub enum Effect {
         temp_id: i64,
         reason: String,
     },
+    AttachmentUnavailable {
+        temp_id: Option<i64>,
+    },
     RequestFilePicker {
         chat_id: i64,
         temp_id: i64,

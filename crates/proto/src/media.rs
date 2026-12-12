@@ -27,7 +27,7 @@ use crate::types::{ProtoMessage, framework_media_kind};
 #[cfg(feature = "live")]
 use domain::message::{MediaKind, Message};
 #[cfg(feature = "live")]
-use std::path::Path;
+use std::path::{Path, PathBuf};
 #[cfg(feature = "live")]
 use std::sync::Arc;
 #[cfg(feature = "live")]
@@ -81,6 +81,59 @@ impl crate::ProtoClient {
             .send_attachment(chat_id, path, framework_media_kind(kind), progress, cancel)
             .await?;
 
+        Ok(Message::from(ProtoMessage::from(sent)))
+    }
+
+    /// Sends one attachment or an album. Progress covers all files.
+    /// Only messages present in the returned updates are available.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProtoError::Framework`] for invalid input, cancellation or transfer failure.
+    pub async fn send_media_group(
+        &self,
+        chat_id: i64,
+        paths: &[PathBuf],
+        kind: MediaKind,
+        caption: &str,
+        progress: impl Fn(u64, u64) + Send,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<Vec<Message>, ProtoError> {
+        let sent = self
+            .inner()
+            .send_media_group(
+                chat_id,
+                paths,
+                framework_media_kind(kind),
+                caption,
+                progress,
+                cancel,
+            )
+            .await?;
+        Ok(sent
+            .into_iter()
+            .map(ProtoMessage::from)
+            .map(Message::from)
+            .collect())
+    }
+
+    /// Sends an Ogg Opus recording as a voice message. Duration is in seconds.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProtoError::Framework`] for invalid input, cancellation or transfer failure.
+    pub async fn send_voice(
+        &self,
+        chat_id: i64,
+        bytes: &[u8],
+        duration: i32,
+        progress: impl Fn(u64, u64) + Send,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<Message, ProtoError> {
+        let sent = self
+            .inner()
+            .send_voice(chat_id, bytes, duration, progress, cancel)
+            .await?;
         Ok(Message::from(ProtoMessage::from(sent)))
     }
 

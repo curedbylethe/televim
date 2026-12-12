@@ -360,6 +360,10 @@ pub enum FrameworkError {
         message_id: i64,
     },
 
+    /// The attachment selection or recording is invalid.
+    #[error("{0}")]
+    InvalidUpload(&'static str),
+
     /// The caller stopped reading an attachment before its upload completed.
     #[error("the attachment upload was cancelled")]
     UploadAborted,

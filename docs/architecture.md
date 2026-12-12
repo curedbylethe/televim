@@ -226,7 +226,7 @@ sends the result as a photo or document and returns the ordinary `MessageInfo`.
 
 A **thin translation layer**. Consumes `telegram-framework` and maps its types into `domain` types. It must not expose any `grammers` or `telegram-framework` types to `domain` or `tui`.
 
-`to_presence` (`types.rs`) maps each `UserPresence` to its `domain::presence::Presence` twin. `account.rs` also maps a reported person's block flag into `domain::account::UserProfile`, and `domain::report::ReportReason` into the framework's own reason enum; the contact and archive calls stay typed through `telegram-framework::contacts` and `dialogs`. `media.rs` calls the `types.rs` mapping from `domain::MediaKind` to the framework upload kind, then passes path, progress callback and cancellation flag to `Client::send_attachment`; the returned `MessageInfo` follows the existing message conversion. The `Offline` timestamp passes through unchanged, so what the time means and how it reads stays in `tui`. `account.rs` carries the presence into the domain `Account`, and `stream.rs` maps `UpdateKind::PeerStatus` to `UpdateEvent::PeerStatus`.
+`to_presence` (`types.rs`) maps each `UserPresence` to its `domain::presence::Presence` twin. `account.rs` also maps a reported person's block flag into `domain::account::UserProfile`, and `domain::report::ReportReason` into the framework's own reason enum; the contact and archive calls stay typed through `telegram-framework::contacts` and `dialogs`. `media.rs` calls the `types.rs` mapping from `domain::MediaKind` to the framework upload kind, then passes file paths and caption to `send_media_group` or encoded bytes and duration to `send_voice`. Both report progress, accept cancellation and return messages through the existing conversion. The `Offline` timestamp passes through unchanged, so what the time means and how it reads stays in `tui`. `account.rs` carries the presence into the domain `Account`, and `stream.rs` maps `UpdateKind::PeerStatus` to `UpdateEvent::PeerStatus`.
 
 ```
 crates/proto/
@@ -450,9 +450,14 @@ The media commands use the action queue seam. `:attach <path>` checks the design
 image and document extension allowlist, raises a confirmation, and captures the
 chat, path and media kind. Confirming queues a negative-id media placeholder
 before `Action::SendAttachment`; its row shows `[sending…]`, then upload progress
-beside it. `Esc` sets the upload's cancellation flag. A failed row keeps its path
-in app state so `o` or `:open` can retry it; dismissing the row releases that
-path. `:open` otherwise opens the highlighted message's cached or downloaded
+beside it. A captioned file or album uses `Action::SendMediaGroup` and one
+placeholder. The framework sends a single message for one file and calls
+`send_album` for several. The first reply replaces the placeholder and the
+others arrive as individual rows. Recording controls run before the client
+gate so a reconnect cannot delay stopping the microphone. Only a confirmed
+voice note enters the upload queue. `Esc` sets the upload's cancellation flag.
+A failed row retains paths and caption or encoded voice bytes for `o` or
+`:open` to retry. Dismissing the row releases the source. `:open` otherwise opens the highlighted message's cached or downloaded
 attachment. `:save <path>` reuses that download path, then copies the cache file
 to the reader's destination off the event loop. `tui` owns neither upload I/O nor
 filesystem access.
@@ -591,6 +596,7 @@ crates/app/
 │   │                   #   fetches, update pump
 │   ├── notify.rs       # Best-effort desktop notification delivery (Notifier seam)
 │   ├── player.rs       # In-app Ogg/Opus voice player: decode, device, pause, position
+│   ├── recording.rs    # Microphone capture and in-memory Ogg/Opus encoding
 │   └── runtime.rs      # Tokio runtime setup, channel wiring, event loop
 ├── tests/
 │   ├── proto_integration.rs  # Opt-in, against a real datacenter

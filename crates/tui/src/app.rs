@@ -109,12 +109,14 @@ const LABEL_CELLS: usize = 69;
 const GLOBAL_SEARCH_FILTERS: &str =
     "Filters: photo_video, document, music, voice, url — since:, until:";
 
-/// Accepted extensions for the initial attachment-send surface.
+const RECORDING_HINT: &str = "Recording voice note · Enter stop · Esc cancel";
+
+/// Accepted extensions for the attachment-send surface.
 pub const ATTACH_KINDS: &str =
-    "Only images and documents can be sent: jpg, png, webp, pdf, docx, txt.";
+    "Files: jpg, png, webp, pdf, docx, txt. Record with :attach --voice.";
 
 /// What `:attach` says when no path was given.
-pub const ATTACH_USAGE: &str = "Attach what? :attach <path> sends an image or a document.";
+pub const ATTACH_USAGE: &str = r#":attach <path> or --album <paths> [--caption "text"] · --voice"#;
 
 /// What `:save` says when no destination path was given.
 pub const SAVE_USAGE: &str = "Save where? :save <path> copies the media to that path.";
@@ -194,17 +196,26 @@ fn import_prompt(path: &std::path::Path) -> String {
     )
 }
 
-fn attach_prompt(path: &std::path::Path, kind: MediaKind) -> String {
+fn attach_prompt(paths: &[PathBuf], kind: MediaKind, caption: &str) -> String {
     let kind = if kind == MediaKind::Photo {
         "image"
     } else {
         "file"
     };
+    let suffix = if caption.is_empty() {
+        ""
+    } else {
+        " with caption"
+    };
+    if paths.len() > 1 {
+        return format!("attach {} {kind}s as album{suffix}? (y/n)", paths.len());
+    }
+    let path = &paths[0];
     let name = path.file_name().map_or_else(
         || path.display().to_string(),
         |name| name.to_string_lossy().into_owned(),
     );
-    format!("attach {kind} {name}? (y/n)")
+    format!("attach {kind} {name}{suffix}? (y/n)")
 }
 
 /// The prompt for `:passphrase`.
@@ -1060,11 +1071,21 @@ pub enum ConfirmKind {
     /// locks the file for good. `y` opens the two entries.
     ChangePassphrase,
 
-    /// Send this local photo or document to the open conversation.
+    /// Send local photos or documents to the open conversation.
     Attach {
         chat_id: i64,
-        path: PathBuf,
+        paths: Vec<PathBuf>,
         kind: MediaKind,
+        caption: String,
+    },
+    RecordVoice {
+        chat_id: i64,
+    },
+    Recording {
+        chat_id: i64,
+    },
+    SendVoice {
+        chat_id: i64,
     },
 
     /// Delete these messages, for both sides.
@@ -1168,6 +1189,23 @@ pub enum Action {
         path: PathBuf,
         kind: MediaKind,
     },
+
+    /// Upload a captioned file or a group of similar files.
+    SendMediaGroup {
+        chat_id: i64,
+        temp_id: i64,
+        paths: Vec<PathBuf>,
+        kind: MediaKind,
+        caption: String,
+    },
+    /// Begin capture after explicit consent.
+    StartRecording { chat_id: i64 },
+    /// Finish capture and hold the recording for confirmation.
+    StopRecording,
+    /// Discard the recording without sending.
+    CancelRecording,
+    /// Send the confirmed voice note.
+    SendVoice { chat_id: i64, temp_id: i64 },
 
     /// Stop the upload for a pending media message.
     CancelUpload { temp_id: i64 },
@@ -3036,6 +3074,43 @@ impl App {
 
     // ---- what the reader asked for --------------------------------------
 
+    /// The chat that owns the pending voice prompt or recording.
+    pub fn recording_chat(&self) -> Option<i64> {
+        if self.ui.mode != Mode::Confirm {
+            return None;
+        }
+        match self.conversation.confirm {
+            Some(
+                ConfirmKind::RecordVoice { chat_id }
+                | ConfirmKind::Recording { chat_id }
+                | ConfirmKind::SendVoice { chat_id },
+            ) => Some(chat_id),
+            _ => None,
+        }
+    }
+
+    /// Leave the voice prompt after a capture error.
+    pub fn cancel_recording(&mut self) {
+        if self.recording_chat().is_some() {
+            self.conversation.set_confirm(None);
+            self.ui.set_mode(Mode::Normal);
+        }
+    }
+
+    /// Handle microphone controls even while network actions are paused.
+    pub fn take_recording_action(&mut self) -> Option<Action> {
+        let at = self.outbox.actions.iter().position(|action| {
+            matches!(
+                action,
+                Action::StartRecording { .. }
+                    | Action::StopRecording
+                    | Action::CancelRecording
+                    | Action::SendVoice { .. }
+            )
+        })?;
+        self.outbox.actions.remove(at)
+    }
+
     /// Takes the oldest local-name write, leaving network actions queued.
     pub fn take_local_name_action(&mut self) -> Option<Action> {
         self.outbox.take_local_name_action()
@@ -4059,7 +4134,15 @@ impl App {
             Some(ConfirmKind::DiscardDraft) => return DISCARD_PROMPT.to_owned(),
             Some(ConfirmKind::Logout) => return LOGOUT_PROMPT.to_owned(),
             Some(ConfirmKind::ImportSession { path }) => return import_prompt(path),
-            Some(ConfirmKind::Attach { path, kind, .. }) => return attach_prompt(path, *kind),
+            Some(ConfirmKind::Attach {
+                paths,
+                kind,
+                caption,
+                ..
+            }) => return attach_prompt(paths, *kind, caption),
+            Some(ConfirmKind::RecordVoice { .. }) => return "record voice note? (y/n)".into(),
+            Some(ConfirmKind::Recording { .. }) => return RECORDING_HINT.into(),
+            Some(ConfirmKind::SendVoice { .. }) => return "send voice note? (y/n)".into(),
             Some(ConfirmKind::ChangePassphrase) => return CHANGE_PASSPHRASE_PROMPT.to_owned(),
             Some(ConfirmKind::DeleteMessages {
                 ids,

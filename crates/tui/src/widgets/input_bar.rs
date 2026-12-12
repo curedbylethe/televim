@@ -249,11 +249,12 @@ const ASSUMED_WIDTH: usize = 80;
 
 /// Every hint, in one list, so the width test cannot forget one.
 ///
-/// Twenty-two entries: the design's hints and the sign-in rows. A string that is
+/// Twenty-three entries: the design's hints and the sign-in rows. A string that is
 /// width-checked by a test and displayed by nothing is the defect this list
 /// exists to prevent, and it is why the count is written out rather than derived.
 #[cfg(test)]
-const ALL_HINTS: [&str; 22] = [
+const ALL_HINTS: [&str; 23] = [
+    crate::app::ATTACH_USAGE,
     NORMAL_HINT,
     NORMAL_HIDDEN_HINT,
     CHAT_LIST_HINT,
@@ -310,6 +311,12 @@ pub fn hint(app: &App) -> &'static str {
         // Above the mode hints it specialises: while a completion is up, the
         // keys it takes mean something else, and the row has to say so.
         (Focus::Input, _) if app.completion().is_some() => COMPLETION_HINT,
+        (Focus::Input, _)
+            if app.input.line.purpose() == PromptKind::Command
+                && app.input.line.text().split_whitespace().next() == Some("attach") =>
+        {
+            crate::app::ATTACH_USAGE
+        }
         // The reaction line names the two things `Enter` can mean there, because
         // `Enter` is the one key whose meaning changes with the prompt.
         (Focus::Input, _) if app.input.line.purpose() == PromptKind::React => REACT_HINT,

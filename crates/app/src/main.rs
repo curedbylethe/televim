@@ -15,6 +15,7 @@ mod notify;
 mod outbox_store;
 mod player;
 mod profile;
+mod recording;
 mod runtime;
 #[cfg(debug_assertions)]
 mod scenario;

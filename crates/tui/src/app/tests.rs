@@ -9388,6 +9388,156 @@ fn attach_confirms_supported_media_then_queues_an_optimistic_upload() {
 }
 
 #[test]
+fn attach_sends_one_confirmed_upload_for_caption_or_album() {
+    use domain::message::MediaKind;
+    for (command, names, expected_kind, expected_caption) in [
+        (
+            r#"attach my file.pdf --caption "read this""#,
+            vec!["my file.pdf"],
+            MediaKind::File,
+            "read this",
+        ),
+        (
+            r#"attach --album "my photo.png" b.jpg --caption "روز خوب""#,
+            vec!["my photo.png", "b.jpg"],
+            MediaKind::Photo,
+            "روز خوب",
+        ),
+        (
+            "attach --album a.pdf b.txt",
+            vec!["a.pdf", "b.txt"],
+            MediaKind::File,
+            "",
+        ),
+    ] {
+        let mut app = App::mock();
+        run_command_line(&mut app, command);
+        assert_eq!(app.take_action(), None);
+        assert_eq!(app.ui.mode, Mode::Confirm);
+        key(&mut app, 'y');
+        let Some(Action::SendMediaGroup {
+            chat_id,
+            temp_id,
+            paths,
+            kind,
+            caption,
+        }) = app.take_action()
+        else {
+            panic!("missing upload for {command}");
+        };
+        assert_eq!(chat_id, MOCK_CHAT);
+        assert_eq!(
+            paths,
+            names
+                .into_iter()
+                .map(std::path::PathBuf::from)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(caption, expected_caption);
+        assert_eq!(kind, expected_kind);
+        assert_eq!(
+            app.conversation
+                .conversation
+                .message(temp_id)
+                .expect("placeholder")
+                .media,
+            Some(kind)
+        );
+        assert_eq!(app.take_action(), None);
+    }
+}
+
+#[test]
+fn attach_rejects_malformed_captions_and_invalid_albums() {
+    for args in [
+        "a.jpg --caption",
+        "a.jpg --caption unquoted",
+        r#"a.jpg --caption "unfinished"#,
+        "--album a.jpg",
+        "--album a.jpg b.pdf",
+        "--album a.jpg b.zip",
+        "--album a.jpg b.jpg c.jpg d.jpg e.jpg f.jpg g.jpg h.jpg i.jpg j.jpg k.jpg",
+    ] {
+        let mut app = App::mock();
+        run_command_line(&mut app, &format!("attach {args}"));
+        assert_eq!(app.ui.mode, Mode::Normal, "{args}");
+        assert_eq!(app.take_action(), None);
+    }
+}
+
+#[test]
+fn attach_limits_captions_by_character_count() {
+    for size in [1024, 1025] {
+        let mut app = App::mock();
+        run_command_line(
+            &mut app,
+            &format!(r#"attach --draft.jpg --caption "{}""#, "日".repeat(size)),
+        );
+        assert_eq!(app.ui.mode == Mode::Confirm, size == 1024);
+    }
+}
+
+#[test]
+fn attach_voice_needs_consent_then_stop_then_confirmation() {
+    let mut app = App::mock();
+    key(&mut app, ':');
+    type_text(&mut app, "attach");
+    assert_eq!(app.status_text(), crate::app::ATTACH_USAGE);
+    type_text(&mut app, " --voice");
+    app.handle_key(press(KeyCode::Enter));
+    assert_eq!(app.status_text(), "record voice note? (y/n)");
+    assert_eq!(app.take_action(), None);
+    key(&mut app, 'y');
+    assert_eq!(
+        app.take_recording_action(),
+        Some(Action::StartRecording { chat_id: MOCK_CHAT })
+    );
+    assert_eq!(app.recording_chat(), Some(MOCK_CHAT));
+    key(&mut app, 'y');
+    assert_eq!(app.take_action(), None);
+    app.handle_key(press(KeyCode::Enter));
+    assert_eq!(app.take_recording_action(), Some(Action::StopRecording));
+    assert_eq!(app.status_text(), "send voice note? (y/n)");
+    key(&mut app, 'y');
+    assert_eq!(app.recording_chat(), None);
+    let Some(Action::SendVoice {
+        chat_id: MOCK_CHAT,
+        temp_id,
+    }) = app.take_recording_action()
+    else {
+        panic!("missing confirmed voice send");
+    };
+    assert_eq!(
+        app.conversation
+            .conversation
+            .message(temp_id)
+            .expect("voice placeholder")
+            .media,
+        Some(domain::message::MediaKind::Voice)
+    );
+    assert_eq!(app.take_action(), None);
+}
+
+#[test]
+fn attach_voice_cancels_before_or_after_stop() {
+    for stop in [false, true] {
+        let mut app = App::mock();
+        run_command_line(&mut app, "attach --voice");
+        key(&mut app, 'y');
+        app.take_recording_action();
+        if stop {
+            app.handle_key(press(KeyCode::Enter));
+            app.take_recording_action();
+        }
+        app.handle_key(press(KeyCode::Esc));
+        assert_eq!(app.take_recording_action(), Some(Action::CancelRecording));
+        assert_eq!(app.recording_chat(), None);
+        assert_eq!(app.ui.mode, Mode::Normal);
+        assert_eq!(app.take_action(), None);
+    }
+}
+
+#[test]
 fn attach_refuses_unsupported_extensions_and_missing_paths() {
     let mut app = App::mock();
     run_command_line(&mut app, "attach");
@@ -9396,7 +9546,7 @@ fn attach_refuses_unsupported_extensions_and_missing_paths() {
     run_command_line(&mut app, "attach archive.zip");
     assert_eq!(
         app.status_text(),
-        "Only images and documents can be sent: jpg, png, webp, pdf, docx, txt."
+        "Files: jpg, png, webp, pdf, docx, txt. Record with :attach --voice."
     );
     assert_eq!(app.ui.mode, Mode::Normal);
     assert_eq!(app.take_action(), None);

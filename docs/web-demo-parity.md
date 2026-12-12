@@ -68,7 +68,8 @@ list manual checks where needed.
 | Media | Open and save | `Enter`, `:save` | Open uses the browser viewer; save starts an immediate fixture-byte download | browser-adapted | `parity_secondary::media_open_save_cancel_and_token_sticker_use_fixture_bytes`; browser manual: open and save media |
 | Media | Cancel download | cancel media prompt | Browser downloads complete immediately; no in-flight download can be cancelled | browser-adapted | `parity_secondary::media_open_save_cancel_and_token_sticker_use_fixture_bytes` |
 | Media | Play voice message | `Space` | The demo has no audio output: the key reports “Voice playback is unavailable in the offline demo.” and a voice row stays inactive, with no bar, clock or mark | impossible | `tui::app::tests::an_inactive_voice_row_is_unchanged` |
-| Media | Send attachment | `:attach` | Browser file picker records the selected filename; file bytes are not read or uploaded | browser-adapted | `simulator::selected_attachment_records_filename_without_claiming_file_bytes`; browser manual: attach local file |
+| Media | Send one uncaptioned attachment | `:attach` with `--caption`, `--album` or `--voice` | “Captions, albums and recording require the native app.” | impossible | `wasm::native_attachments_leave_no_pending_or_failed_message` |
+| `:attach` | For one uncaptioned attachment, the browser file picker records the selected filename; file bytes are not read or uploaded | browser-adapted | `simulator::selected_attachment_records_filename_without_claiming_file_bytes`; browser manual: attach local file |
 | Stickers | Render fixture sticker | conversation render | Real sticker decoder runs; token mode remains available when graphics are unavailable | browser-adapted | `parity_secondary::media_open_save_cancel_and_token_sticker_use_fixture_bytes`; browser manual: sticker fallback |
 | Presence | Typing and online status | simulated time | Presence and typing updates reach real `App` state on deterministic timers | simulated | `simulator::scheduled_arrivals_respect_open_chat_and_timing` |
 | Settings | Open settings | `:settings` | Native command opens the self profile card; browser shell keeps display settings | browser-adapted | `tui::app::tests::settings_command_opens_the_profile`; browser manual: settings card and shell controls |
@@ -85,6 +86,7 @@ effect; refusal rows also use `simulator::unsupported_native_actions_say_why`.
 | `Update` | “Updates are disabled in the offline demo.” | impossible | `parity_secondary::browser_only_actions_keep_offline_claims_honest` |
 | `Edit`, `Delete`, `Forward` | Mutate fictional messages through the local simulator; text sends drain the outbox instead of an action (row “Send”) | simulated | `parity_core::send_and_reply_use_fixture_state`; `simulator::edit_delete_and_forward_mutate_world` |
 | `React` | “Reactions are unavailable in the offline demo.” The native `+` prompt, its `One emoji only.` placeholder and its restricted completion still render; no chip is applied | impossible | `simulator::unsupported_native_actions_say_why` |
+| `SendMediaGroup`, `StartRecording`, `StopRecording`, `CancelRecording`, `SendVoice` | “Captions, albums and recording require the native app.” | impossible | `wasm::native_attachments_leave_no_pending_or_failed_message` |
 | `SendAttachment` | Browser file picker records a filename; bytes stay unread and unuploaded | browser-adapted | `simulator::selected_attachment_records_filename_without_claiming_file_bytes` |
 | `CancelUpload`, `RetryUpload`, `DismissUpload` | Cancel, retry or dismiss a local simulated upload | simulated | `simulator::cancelled_upload_retries_once_without_early_world_message`; `parity_core::send_failure_dismiss_and_attachment_retry_follow_native_actions` |
 | `FetchContact`, `FetchContacts`, `ResolveUser` | Read seeded profiles, contacts and candidates | simulated | `parity_secondary::contacts_profiles_blocks_reports_and_empty_results_use_seeded_data` |
@@ -121,7 +123,8 @@ Every command in the product list has a row here. Supported commands use native 
 | `:search <query>` | Search across fixture messages with native filters and paging | simulated | `parity_secondary::filtered_global_search_pages_append_to_real_search_state` |
 | `:more` | Append next fixture search page when more results exist | simulated | `parity_secondary::filtered_global_search_pages_append_to_real_search_state`; browser manual: global search |
 | `:discard` | Confirm then clear current draft | simulated | `parity_core::discard_command_confirms_and_clears_the_draft` |
-| `:attach` | Browser file picker records the selected filename; bytes stay unread and unuploaded | browser-adapted | `simulator::selected_attachment_records_filename_without_claiming_file_bytes`; browser manual: attach local file |
+| `:attach` with `--caption`, `--album` or `--voice` | “Captions, albums and recording require the native app.” | impossible | `wasm::native_attachments_leave_no_pending_or_failed_message` |
+| `:attach` | For one uncaptioned attachment, the browser file picker records the selected filename; bytes stay unread and unuploaded | browser-adapted | `simulator::selected_attachment_records_filename_without_claiming_file_bytes`; browser manual: attach local file |
 | `:open` | Open available fixture media in browser viewer | browser-adapted | `parity_secondary::media_open_save_cancel_and_token_sticker_use_fixture_bytes`; browser manual: open media |
 | `:save <path>` | Browser download uses fixture bytes; path is not written | browser-adapted | `parity_secondary::media_open_save_cancel_and_token_sticker_use_fixture_bytes`; browser manual: save media |
 | `:date <ISO>` | Jump to nearest fixture message date | simulated | `tui::app::tests::a_date_jump_label_names_the_day` |
@@ -150,7 +153,7 @@ The `PromptKind` inventory is `Message`, `Command`, `Search`, `NewChat`,
 `GlobalSearch`, `Reply`, `Edit`, `Phone`, `Code`, `Password`, `Passphrase`,
 `NewPassphrase` and `RepeatPassphrase`. The `ConfirmKind` inventory is `Quit`,
 `Restart`, `DiscardDraft`, `Logout`, `ImportSession`, `ChangePassphrase`,
-`Attach`, `DeleteMessages`, `Block`, `DeleteConversation` and `Report`.
+`Attach`, `RecordVoice`, `Recording`, `SendVoice`, `DeleteMessages`, `Block`, `DeleteConversation` and `Report`.
 
 | Overlay | Native flow | Demo outcome | Evidence |
 | :--- | :--- | :--- | :--- |
@@ -163,7 +166,8 @@ The `PromptKind` inventory is `Message`, `Command`, `Search`, `NewChat`,
 | Restart | Confirm after update install | No update can be installed; status says “No update is installed in the offline demo.” | `simulator::unsupported_native_actions_say_why` |
 | DiscardDraft | Confirm draft discard | Native confirmation clears local draft | `parity_core::discard_command_confirms_and_clears_the_draft` |
 | Logout, ImportSession, ChangePassphrase | Confirm session mutation | Session actions remain unavailable; no account or file is changed | `parity_secondary::browser_only_actions_keep_offline_claims_honest` |
-| Attach | Confirm local media send | Browser file picker records the filename; no bytes are read or uploaded | `simulator::selected_attachment_records_filename_without_claiming_file_bytes`; browser manual: attach local file |
+| Attach, RecordVoice, Recording, SendVoice | Confirm a caption, album or voice recording | The demo refuses the request before opening a file picker or microphone. It clears the recording prompt and removes any pending message. | `wasm::native_attachments_leave_no_pending_or_failed_message` |
+| Attach | Confirm one uncaptioned attachment | Browser file picker records the filename; no bytes are read or uploaded | `simulator::selected_attachment_records_filename_without_claiming_file_bytes`; browser manual: attach local file |
 | DeleteMessages | Confirm selected message deletion | Deletes fixture messages locally | `parity_core::delete_uses_fixture_state` |
 | Block | Confirm block or unblock | Updates local blocked set; no server request | `parity_secondary::contacts_profiles_blocks_reports_and_empty_results_use_seeded_data` |
 | Forward | Choose destination chat | Copies fixture messages with new local ids | `simulator::edit_delete_and_forward_mutate_world`; browser manual: forward message |

@@ -464,8 +464,17 @@ pub enum Event {
         result: Result<Message, ProtoError>,
     },
 
+    /// Telegram accepted the album, possibly without echoing every message.
+    AlbumSent {
+        generation: u64,
+        chat_id: i64,
+        temp_id: i64,
+        messages: Vec<Message>,
+    },
+
     /// An attachment upload has read another chunk.
     UploadProgress {
+        generation: u64,
         chat_id: i64,
         temp_id: i64,
         sent: u64,
@@ -1063,7 +1072,10 @@ pub struct State {
     /// moved on to another message.
     play_downloads: Vec<(i64, i64)>,
 
-    /// Local paths kept for pending and failed attachment sends, keyed by their
+    recording: Option<(i64, crate::recording::Recording)>,
+    recorded: Option<(i64, Vec<u8>, i32)>,
+
+    /// Sources kept for pending and failed attachment sends, keyed by their
     /// negative placeholder ids so a failed upload can be retried.
     pending_uploads: HashMap<i64, PendingAttachment>,
 
@@ -1385,6 +1397,24 @@ impl State {
         self.slot
     }
 
+    fn clear_uploads(&mut self) {
+        self.recording = None;
+        self.recorded = None;
+        for (_, pending) in self.pending_uploads.drain() {
+            pending.cancel.store(true, Ordering::Relaxed);
+        }
+        self.held.retain(|action| {
+            !matches!(
+                action,
+                Action::SendAttachment { .. }
+                    | Action::SendMediaGroup { .. }
+                    | Action::RetryUpload { .. }
+                    | Action::DismissUpload { .. }
+                    | Action::CancelUpload { .. }
+            )
+        });
+    }
+
     /// A read-only move off the screen, so the loop can write it.
     fn next_action(&mut self, app: &mut App) -> Option<Action> {
         self.held.pop_front().or_else(|| app.take_action())
@@ -1453,6 +1483,7 @@ impl State {
         self.flush_drafts(app);
         self.outbox_file = None;
         self.outbox_in_flight = None;
+        self.clear_uploads();
         self.outbox_generation += 1;
         self.feed_generation += 1;
         // Dropping the sender ends the old feed quietly: its pump reports nothing.
@@ -3345,6 +3376,12 @@ pub fn drive(app: &mut App, state: &mut State, tx: &UnboundedSender<AppEvent>) {
     // them in.
     run_session_actions(app, state);
     run_local_name_actions(app, state);
+    if let Err(reason) = run_recording_actions(app, state) {
+        state.recording = None;
+        state.recorded = None;
+        app.cancel_recording();
+        app.flash(reason);
+    }
 
     // The reader's outbound requests are drained before `wanted`, which returns
     // early while a history page backs off and while nothing is open: a send
@@ -4464,6 +4501,68 @@ async fn report_sign_in(
     }
 }
 
+// Drain microphone controls even if a network action is waiting for reconnect.
+fn run_recording_actions(app: &mut App, state: &mut State) -> Result<(), String> {
+    while let Some(action) = app.take_recording_action() {
+        match action {
+            Action::StartRecording { chat_id } if app.recording_chat() == Some(chat_id) => {
+                state.recorded = None;
+                state.recording = Some((chat_id, crate::recording::Recording::start()?));
+            }
+            Action::StopRecording => {
+                let Some((chat_id, recording)) = state.recording.take() else {
+                    return Err("No recording is active".into());
+                };
+                let (bytes, duration) = recording.stop()?;
+                state.recorded = Some((chat_id, bytes, duration));
+            }
+            Action::CancelRecording => {
+                state.recording = None;
+                state.recorded = None;
+            }
+            Action::SendVoice { chat_id, temp_id } => {
+                if let Some((target, bytes, duration)) = state.recorded.take()
+                    && target == chat_id
+                {
+                    store_pending_upload(
+                        state,
+                        temp_id,
+                        UploadSource::Voice {
+                            bytes: bytes.into(),
+                            duration,
+                        },
+                    );
+                    state.hold(Action::RetryUpload { chat_id, temp_id });
+                } else {
+                    app.end_send(temp_id);
+                    app.dismiss_failed(temp_id);
+                    return Err("No recording is available".into());
+                }
+            }
+            _ => {}
+        }
+    }
+    if state.recording.is_some() && app.focus.reported && !app.focus.focused {
+        return Err("Recording cancelled on focus loss".into());
+    }
+    let chat = app.recording_chat();
+    if let Some((target, recording)) = &state.recording {
+        if Some(*target) == chat {
+            recording.check()?;
+        } else {
+            state.recording = None;
+        }
+    }
+    if state
+        .recorded
+        .as_ref()
+        .is_some_and(|(target, ..)| Some(*target) != chat)
+    {
+        state.recorded = None;
+    }
+    Ok(())
+}
+
 fn handle_upload_action(
     client: &Arc<ProtoClient>,
     state: &mut State,
@@ -4476,14 +4575,44 @@ fn handle_upload_action(
             temp_id,
             path,
             kind,
-        } => start_upload(client, state, *chat_id, *temp_id, path, *kind, tx),
+        } => start_upload(
+            client,
+            state,
+            *chat_id,
+            *temp_id,
+            UploadSource::file(path.clone(), *kind),
+            tx,
+        ),
+        Action::SendMediaGroup {
+            chat_id,
+            temp_id,
+            paths,
+            kind,
+            caption,
+        } => {
+            start_upload(
+                client,
+                state,
+                *chat_id,
+                *temp_id,
+                UploadSource::Files {
+                    paths: paths.clone(),
+                    kind: *kind,
+                    caption: caption.clone(),
+                },
+                tx,
+            );
+        }
         Action::RetryUpload { chat_id, temp_id } => {
-            let pending = state
-                .pending_uploads
-                .get(temp_id)
-                .map(|pending| (pending.path.clone(), pending.kind));
-            if let Some((path, kind)) = pending {
-                start_upload(client, state, *chat_id, *temp_id, &path, kind, tx);
+            if let Some(pending) = state.pending_uploads.get(temp_id) {
+                start_upload(
+                    client,
+                    state,
+                    *chat_id,
+                    *temp_id,
+                    pending.source.clone(),
+                    tx,
+                );
             } else {
                 let _ = tx.send(AppEvent::Net(Event::Sent {
                     generation: state.outbox_generation,
@@ -4506,12 +4635,10 @@ fn start_upload(
     state: &mut State,
     chat_id: i64,
     temp_id: i64,
-    path: &Path,
-    kind: MediaKind,
+    source: UploadSource,
     tx: &UnboundedSender<AppEvent>,
 ) {
-    let cancel = store_pending_upload(state, temp_id, path.to_path_buf(), kind);
-    let upload_path = expand_tilde(path);
+    let cancel = store_pending_upload(state, temp_id, source.clone());
     let generation = state.outbox_generation;
 
     let client = Arc::clone(client);
@@ -4520,15 +4647,42 @@ fn start_upload(
         let progress_tx = tx.clone();
         let progress = move |sent, total| {
             let _ = progress_tx.send(AppEvent::Net(Event::UploadProgress {
+                generation,
                 chat_id,
                 temp_id,
                 sent,
                 total,
             }));
         };
-        let result = client
-            .send_attachment(chat_id, &upload_path, kind, progress, cancel)
-            .await;
+        let result = match source {
+            UploadSource::Files {
+                paths,
+                kind,
+                caption,
+            } => {
+                let paths: Vec<_> = paths.iter().map(|path| expand_tilde(path)).collect();
+                match client
+                    .send_media_group(chat_id, &paths, kind, &caption, progress, cancel)
+                    .await
+                {
+                    Ok(messages) => {
+                        let _ = tx.send(AppEvent::Net(Event::AlbumSent {
+                            generation,
+                            chat_id,
+                            temp_id,
+                            messages,
+                        }));
+                        return;
+                    }
+                    Err(error) => Err(error),
+                }
+            }
+            UploadSource::Voice { bytes, duration } => {
+                client
+                    .send_voice(chat_id, &bytes, duration, progress, cancel)
+                    .await
+            }
+        };
         let _ = tx.send(AppEvent::Net(Event::Sent {
             generation,
             chat_id,
@@ -4538,18 +4692,12 @@ fn start_upload(
     });
 }
 
-fn store_pending_upload(
-    state: &mut State,
-    temp_id: i64,
-    path: PathBuf,
-    kind: MediaKind,
-) -> Arc<AtomicBool> {
+fn store_pending_upload(state: &mut State, temp_id: i64, source: UploadSource) -> Arc<AtomicBool> {
     let cancel = Arc::new(AtomicBool::new(false));
     state.pending_uploads.insert(
         temp_id,
         PendingAttachment {
-            path,
-            kind,
+            source,
             cancel: Arc::clone(&cancel),
         },
     );
@@ -4809,6 +4957,11 @@ fn request_plain(
             | Action::ChangeSessionPassphrase { .. }
             | Action::Update(_)
             | Action::SendAttachment { .. }
+            | Action::SendMediaGroup { .. }
+            | Action::StartRecording { .. }
+            | Action::StopRecording
+            | Action::CancelRecording
+            | Action::SendVoice { .. }
             | Action::CancelUpload { .. }
             | Action::RetryUpload { .. }
             | Action::DismissUpload { .. }
@@ -4896,6 +5049,7 @@ fn apply_logged_out(app: &mut App, state: &mut State, result: Result<(), String>
             }
             app.clear_sends();
             state.outbox_in_flight = None;
+            state.clear_uploads();
             state.outbox_generation += 1;
             state.feed_generation += 1;
             state.read_owed.clear();
@@ -5283,12 +5437,44 @@ pub fn apply(app: &mut App, state: &mut State, event: Event) {
         Event::UserResolved { query, user } => apply_user_resolved(app, &query, user),
         Event::UsersListed { query, users } => apply_users_listed(app, &query, users),
         Event::UserLookupFailed { query, reason } => apply_user_lookup_failed(app, &query, reason),
+        Event::AlbumSent {
+            generation,
+            chat_id,
+            temp_id,
+            messages,
+        } => {
+            if generation != state.outbox_generation {
+                return;
+            }
+            state.owe_read_after_send(generation, chat_id);
+            let mut messages = messages.into_iter();
+            if let Some(first) = messages.next() {
+                state.remember_sent(&first);
+                apply_sent(app, state, chat_id, temp_id, Ok(first));
+                for message in messages {
+                    state.remember_sent(&message);
+                    let _ = app.apply_update(&UpdateEvent::NewMessage(message));
+                }
+            } else {
+                // A successful RPC with no echoes must never invite a duplicate send.
+                state.pending_uploads.remove(&temp_id);
+                app.end_send(temp_id);
+                app.conversation.downloads.forget(chat_id, temp_id);
+                if app.conversation.conversation.window.chat_id == chat_id {
+                    app.dismiss_failed(temp_id);
+                    app.flash("Sent. Reopen the chat to refresh messages.");
+                }
+            }
+        }
         Event::Sent {
             generation,
             chat_id,
             temp_id,
             result,
         } => {
+            if generation != state.outbox_generation {
+                return;
+            }
             // Cached whether or not the reader is still in the conversation:
             // the screen drops an answer it has left, the cache does not.
             if let Ok(message) = &result {
@@ -5299,12 +5485,15 @@ pub fn apply(app: &mut App, state: &mut State, event: Event) {
         }
 
         Event::UploadProgress {
+            generation,
             chat_id,
             temp_id,
             sent,
             total,
         } => {
-            if app.conversation.conversation.window.chat_id == chat_id {
+            if generation == state.outbox_generation
+                && app.conversation.conversation.window.chat_id == chat_id
+            {
                 if !app.conversation.downloads.is_in_flight(chat_id, temp_id) {
                     app.conversation.downloads.start(chat_id, temp_id);
                 }
@@ -5544,11 +5733,31 @@ struct Playing {
     path: PathBuf,
 }
 
-/// An attachment upload the reader may retry, with the path kept only in this
-/// process and the flag shared with the transfer task.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum UploadSource {
+    Files {
+        paths: Vec<PathBuf>,
+        kind: MediaKind,
+        caption: String,
+    },
+    Voice {
+        bytes: Arc<[u8]>,
+        duration: i32,
+    },
+}
+
+impl UploadSource {
+    fn file(path: PathBuf, kind: MediaKind) -> Self {
+        Self::Files {
+            paths: vec![path],
+            kind,
+            caption: String::new(),
+        }
+    }
+}
+
 struct PendingAttachment {
-    path: PathBuf,
-    kind: MediaKind,
+    source: UploadSource,
     cancel: Arc<AtomicBool>,
 }
 
@@ -19749,6 +19958,7 @@ mod media_tests {
             &mut app,
             &mut state,
             Event::UploadProgress {
+                generation: 0,
                 chat_id: CHAT,
                 temp_id: -1,
                 sent: 42,
@@ -19775,6 +19985,7 @@ mod media_tests {
             &mut app,
             &mut state,
             Event::UploadProgress {
+                generation: 0,
                 chat_id: CHAT,
                 temp_id: -1,
                 sent: 42,
@@ -19817,8 +20028,7 @@ mod media_tests {
         let cancel = store_pending_upload(
             &mut state,
             -1,
-            PathBuf::from("picture.png"),
-            MediaKind::Photo,
+            UploadSource::file(PathBuf::from("picture.png"), MediaKind::Photo),
         );
         app.begin_send(-1);
         app.conversation.downloads.start(CHAT, -1);
@@ -19845,8 +20055,7 @@ mod media_tests {
         let cancel = store_pending_upload(
             &mut state,
             -2,
-            PathBuf::from("document.pdf"),
-            MediaKind::File,
+            UploadSource::file(PathBuf::from("document.pdf"), MediaKind::File),
         );
         app.begin_send(-2);
         app.conversation.downloads.start(CHAT, -2);
@@ -19901,13 +20110,131 @@ mod media_tests {
     }
 
     #[test]
+    fn album_upload_replaces_one_placeholder_and_retains_every_echo() {
+        let mut app = app_for_chat(CHAT);
+        let mut state = State::default();
+        let temp_id = app
+            .conversation
+            .conversation
+            .queue_media_send(MediaKind::Photo, None);
+        let source = UploadSource::Files {
+            paths: vec!["a.jpg".into(), "b.jpg".into()],
+            kind: MediaKind::Photo,
+            caption: "Trip".into(),
+        };
+        store_pending_upload(&mut state, temp_id, source.clone());
+        apply_sent(
+            &mut app,
+            &mut state,
+            CHAT,
+            temp_id,
+            Err(missing_upload_error()),
+        );
+        assert_eq!(state.pending_uploads[&temp_id].source, source);
+        let messages = [1, 2].map(|id| Message {
+            status: MessageStatus::Sent,
+            is_outgoing: true,
+            text: Cow::Borrowed(if id == 1 { "Trip" } else { "" }),
+            ..media_message(CHAT, id, Some(MediaKind::Photo))
+        });
+        apply(
+            &mut app,
+            &mut state,
+            Event::AlbumSent {
+                generation: 0,
+                chat_id: CHAT,
+                temp_id,
+                messages: messages.to_vec(),
+            },
+        );
+        let view = &app.conversation.conversation;
+        assert!(view.message(temp_id).is_none());
+        for message in messages {
+            let echoed = view.message(message.id).expect("album item");
+            assert_eq!(echoed.text, message.text);
+            assert_eq!(echoed.media, message.media);
+        }
+        assert!(state.pending_uploads.is_empty());
+    }
+
+    #[test]
+    fn album_upload_without_echoes_never_offers_a_duplicate_retry() {
+        let mut app = app_for_chat(CHAT);
+        let mut state = State::default();
+        let temp_id = app
+            .conversation
+            .conversation
+            .queue_media_send(MediaKind::Photo, None);
+        app.begin_send(temp_id);
+        store_pending_upload(
+            &mut state,
+            temp_id,
+            UploadSource::file("a.jpg".into(), MediaKind::Photo),
+        );
+        apply(
+            &mut app,
+            &mut state,
+            Event::AlbumSent {
+                generation: 0,
+                chat_id: CHAT,
+                temp_id,
+                messages: Vec::new(),
+            },
+        );
+        assert!(app.conversation.conversation.message(temp_id).is_none());
+        assert!(state.pending_uploads.is_empty());
+    }
+
+    #[test]
+    fn confirmed_voice_upload_keeps_bytes_offline_and_clears_on_switch() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut app = app_for_chat(CHAT);
+        let mut state = State::default();
+        for code in ":attach --voice".chars().map(KeyCode::Char).chain([
+            KeyCode::Enter,
+            KeyCode::Char('y'),
+            KeyCode::Enter,
+        ]) {
+            app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+        }
+        // Substitute a completed capture without touching the microphone.
+        assert_eq!(
+            app.take_recording_action(),
+            Some(Action::StartRecording { chat_id: CHAT })
+        );
+        assert_eq!(app.take_recording_action(), Some(Action::StopRecording));
+        state.recorded = Some((CHAT, vec![1, 2], 3));
+        app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+        run_recording_actions(&mut app, &mut state).expect("voice queued");
+        let Some(Action::RetryUpload {
+            chat_id: CHAT,
+            temp_id,
+        }) = state.held.front()
+        else {
+            panic!("expected an offline voice upload");
+        };
+        let pending = &state.pending_uploads[temp_id];
+        assert_eq!(
+            pending.source,
+            UploadSource::Voice {
+                bytes: Arc::from([1, 2]),
+                duration: 3
+            }
+        );
+        let cancel = pending.cancel.clone();
+        state.clear_uploads();
+        assert!(cancel.load(Ordering::Relaxed));
+        assert!(state.pending_uploads.is_empty());
+        assert!(state.held.is_empty());
+    }
+
+    #[test]
     fn upload_cancel_dismiss_and_retry_state_use_the_same_path_and_fresh_flag() {
         let mut state = State::default();
         let first = store_pending_upload(
             &mut state,
             -1,
-            PathBuf::from("picture.png"),
-            MediaKind::Photo,
+            UploadSource::file(PathBuf::from("picture.png"), MediaKind::Photo),
         );
         cancel_upload(&state, -1);
         cancel_upload(&state, -2);
@@ -19916,12 +20243,13 @@ mod media_tests {
         let retry = store_pending_upload(
             &mut state,
             -1,
-            PathBuf::from("picture.png"),
-            MediaKind::Photo,
+            UploadSource::file(PathBuf::from("picture.png"), MediaKind::Photo),
         );
         let pending = state.pending_uploads.get(&-1).expect("retry is stored");
-        assert_eq!(pending.path, PathBuf::from("picture.png"));
-        assert_eq!(pending.kind, MediaKind::Photo);
+        assert_eq!(
+            pending.source,
+            UploadSource::file(PathBuf::from("picture.png"), MediaKind::Photo)
+        );
         assert!(!retry.load(Ordering::Relaxed));
         assert!(!Arc::ptr_eq(&first, &retry));
 

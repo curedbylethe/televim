@@ -129,6 +129,7 @@ fn parse(line: &str) -> Option<Event> {
             let sent = words.next()?.parse().ok()?;
             let total = words.next()?.parse().ok()?;
             Some(Event::Net(NetEvent::UploadProgress {
+                generation: 0,
                 chat_id,
                 temp_id,
                 sent,
@@ -224,6 +225,7 @@ mod tests {
         assert!(matches!(
             parse("upload-progress 1 -1 42 100"),
             Some(Event::Net(NetEvent::UploadProgress {
+                generation: 0,
                 chat_id: 1,
                 temp_id: -1,
                 sent: 42,

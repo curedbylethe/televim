@@ -31,6 +31,7 @@
     visual: ' d: delete  y: yank  s: forward  r: reply  Esc: cancel',
     /* a confirmation outranks every hint, so a confirm hint has no state to be shown in. */
     draft: ' ⏎ draft — i to continue, :discard',
+    attach: ':attach <path> or --album <paths> [--caption "text"] · --voice',
     typing: ' ⏎: send  ^J: newline  shift+⏎: newline where supported',
     complete: ' ⇥/⏎: pick  ↑/↓: choose  Esc: close',
     lnormal: ' i/a: ins  w/b/e  x: del  dw/cc  p: paste  gg/G: ends  ⏎: send  Esc',
@@ -934,6 +935,11 @@
   function keyIn(s, k) {
     if (s.view === 'quit') { const n = fresh(); Object.keys(s).forEach((x) => delete s[x]); Object.assign(s, n); return s; }
     if (s.confirm) { s.flash = ''; confirmKey(s, k); return s; }
+    if (s.recording) {
+      if (k === 'Enter') ask(s, 'send voice note? (y/n)', s.recording);
+      if (k === 'Enter' || k === 'Escape') s.recording = null;
+      return s;
+    }
     /* a fetch is in flight: Esc drops it and every other key waits for the answer */
     if (s.jump) { if (k === 'Escape') s.jump = null; return s; }
     if (s.pass) return passKey(s, k);
@@ -1449,15 +1455,15 @@
      `:attach <path>` asks first, because a sent file is seen by somebody else and cannot be taken back
      from this screen, and then sends the way a typed message does: the row appears at once with
      `[sending…]` on its last row. The transfer's progress sits beside the placeholder in the token a
-     download uses, `[image… 42%]`, never in place of the body. Only images and documents are sent; the
-     message is the kind's placeholder, so a settled upload is an ordinary `[image]` or `[file]`.
+     download uses, `[image… 42%]`, never in place of the body. A caption replaces the placeholder on the
+     first item. The recording stage models key handling without opening a microphone.
      A path opening with `!` stands in for an upload that fails, as it does for a failed search; the
      `!` is not part of the name. The tick that moves an upload is `answer`, one step per network turn.
      `o` and `:open` are one action. `Esc` cancels an upload in flight. */
   const ATTACH_IMAGE = ['jpg', 'jpeg', 'png', 'webp'];
   const ATTACH_DOC = ['pdf', 'doc', 'docx', 'odt', 'rtf', 'txt', 'md', 'csv', 'xls', 'xlsx', 'ppt', 'pptx'];
-  const ATTACH_KINDS = 'Only images and documents can be sent: jpg, png, webp, pdf, docx, txt.';
-  const ATTACH_USAGE = 'Attach what? :attach <path> sends an image or a document.';
+  const ATTACH_KINDS = 'Files: jpg, png, webp, pdf, docx, txt. Record with :attach --voice.';
+  const ALBUM_USAGE = 'Albums need 2–10 images or 2–10 documents.';
   const SAVE_USAGE = 'Save where? :save <path> copies the media to that path.';
   const UPLOAD_STEPS = [42, 87];   /* the percentages the first two ticks reach; the third settles */
   const kindWord = (m) => MEDIA_LABEL[m.kind].slice(1, -1);
@@ -1467,25 +1473,62 @@
   };
   const failedUpload = (m) => !!(m && m.up && !m.up.on && m.status && m.status.startsWith('failed'));
   function attachCmd(s, arg) {
-    if (!arg) return refuse(s, ATTACH_USAGE);
-    const fail = arg[0] === '!', name = (fail ? arg.slice(1) : arg).split('/').pop();
-    const ext = ((name.match(/\.([A-Za-z0-9]+)$/) || [])[1] || '').toLowerCase();
-    const kind = ATTACH_IMAGE.includes(ext) ? 'Photo' : ATTACH_DOC.includes(ext) ? 'File' : '';
-    if (!kind) return refuse(s, ATTACH_KINDS);
     const c = chat(s);   /* the question keeps its conversation, so `y` cannot send into another */
-    ask(s, 'attach ' + kindWord({ kind }) + ' ' + name + '? (y/n)', (x) => {
+    function send(kind, caption, fail, count) {
       const last = c.msgs[c.msgs.length - 1];
-      const m = media('you', kind, { status: 'sending…', up: { on: true, pct: 0, step: 0, fail } });
+      const m = media('you', kind, { pendingCaption: caption, status: 'sending…', up: { on: true, pct: 0, step: 0, fail } });
+      if (count > 1) m.album = count;
       if (last && last.at != null) m.at = Math.max(NOW, last.at);
-      c.msgs.push(m); c.cur = c.msgs.length - 1; x.vis = null;
-    });
+      c.msgs.push(m); c.cur = c.msgs.length - 1; s.vis = null;
+    }
+    if (arg === '--voice') {
+      ask(s, 'record voice note? (y/n)', (x) => { x.recording = () => send('Voice'); });
+      return;
+    }
+    const cap = arg.match(/\s+--caption\s+"([^"]+)"$/);
+    if (cap && !cap[1].trim()) return refuse(s, HINT.attach);
+    if (cap && chars(cap[1]) > 1024) return refuse(s, 'Captions can contain at most 1024 characters.');
+    if (cap) arg = arg.slice(0, cap.index);
+    const album = /^--album(?:\s|$)/.test(arg);
+    if (album) arg = arg.slice(7).trim();
+    if (album && !arg) return refuse(s, ALBUM_USAGE);
+    if (!arg || /(?:^|\s)--(?:caption|voice|album)(?:\s|$)/.test(arg)) return refuse(s, HINT.attach);
+    const paths = album ? arg.match(/"[^"]*"(?=\s|$)|\S+/g) : [arg];
+    if (album && (paths.length < 2 || paths.length > 10)) return refuse(s, ALBUM_USAGE);
+    let kind, name;
+    for (const path of paths) {
+      name = path.replace(/^"([^"]+)"$/, '$1');
+      if (name.includes('"')) return refuse(s, HINT.attach);
+      name = name.replace(/^!/, '').split('/').pop();
+      const ext = ((name.match(/\.([A-Za-z0-9]+)$/) || [])[1] || '').toLowerCase();
+      const next = ATTACH_IMAGE.includes(ext) ? 'Photo' : ATTACH_DOC.includes(ext) ? 'File' : '';
+      if (!next) return refuse(s, ATTACH_KINDS);
+      if (kind && kind !== next) return refuse(s, ALBUM_USAGE);
+      kind = next;
+    }
+    const label = kindWord({ kind });
+    const what = album ? paths.length + ' ' + label + 's as album' : label + ' ' + name;
+    ask(s, 'attach ' + what + (cap ? ' with caption' : '') + '? (y/n)',
+      () => send(kind, cap && cap[1], paths.some((p) => p.startsWith('!')), paths.length));
   }
-  function uploadStep(m) {
+  function uploadStep(s, m) {
     const u = m.up;
     u.step++;
     if (u.fail && u.step === 2) { u.on = false; m.status = 'failed: no route'; }
     else if (u.step <= UPLOAD_STEPS.length) u.pct = UPLOAD_STEPS[u.step - 1];
-    else { m.status = null; delete m.up; }
+    else {
+      m.status = null; delete m.up;
+      if (m.pendingCaption) {
+        m.text = m.pendingCaption; m.ph = false; delete m.pendingCaption;
+      }
+      if (m.album) {
+        const c = s.chats.find((c) => c.msgs.includes(m)), i = c.msgs.indexOf(m);
+        const rest = Array.from({ length: m.album - 1 }, () => media('you', m.kind, { at: m.at }));
+        c.msgs.splice(i + 1, 0, ...rest);
+        if (c.cur >= i) c.cur += rest.length;
+        delete m.album;
+      }
+    }
   }
   function cancelUpload(m) { m.up.on = false; m.status = 'failed: cancelled'; }
   const mediaOnHand = (m) => !!(m && m.kind && !(m.up && m.up.on) && !(m.status && m.status.startsWith('failed')));
@@ -1986,7 +2029,7 @@
     if (s.newchat && s.newchat.pending) { s.newchat.pending = false; return s; }
     if (s.jump) return landJump(s);
     const up = liveUpload(s);
-    if (up) { uploadStep(up); return s; }
+    if (up) { uploadStep(s, up); return s; }
     const note = playingNote(s);
     if (note) { playStep(note); return s; }
     if (s.pass && s.pass.checking) return passAnswer(s);
@@ -2127,14 +2170,14 @@
 
   /* ---------- modes ---------- */
   function modeName(s) {
-    if (s.confirm) return 'CONFIRM';
+    if (s.confirm || s.recording) return 'CONFIRM';
     if (s.line) return s.line.mode === 'insert' ? 'INSERT' : s.line.mode === 'visual' ? 'VISUAL' : 'NORMAL';
     if (s.card && s.card.vis) return 'VISUAL';
     return s.vis ? 'VISUAL' : 'NORMAL';
   }
   function setMode(s, name) {
     if (s.view !== 'chat') return;
-    s.confirm = null; s.line = null; s.vis = null; s.search = null; s.newchat = null; s.jump = null; s.pend = ''; s.flash = ''; s.days = 0;
+    s.confirm = null; s.recording = null; s.line = null; s.vis = null; s.search = null; s.newchat = null; s.jump = null; s.pend = ''; s.flash = ''; s.days = 0;
     /* a card has no insert stage and its confirmation comes from d on the logout row */
     if (s.card) {
       s.card.vis = name === 'VISUAL' ? { mode: 'char', row: s.card.row, anchorCol: s.card.col } : null;
@@ -2309,12 +2352,14 @@
          typed something the prompt would not take has to see why before the key help */
       if (L.kind === 'react' && s.flash) return { t: ' ' + s.flash, a: 't' };
       if (L.kind === 'react') return { t: HINT.react, a: 'd' };
+      if (L.kind === 'command' && /^\s*attach(?:\s|$)/.test(L.buf)) return { t: HINT.attach, a: 'd' };
       if (L.mode === 'insert' && activeComp(L)) return { t: HINT.complete, a: 'd' };
       return { t: L.mode === 'insert' ? HINT.typing : L.mode === 'normal' ? HINT.lnormal : HINT.lvisual, a: 'd' };
     }
     if (A && A.away) return { t: ' sign-in paused; Tab brings it back', a: 'd' };
     /* a confirmation outranks every hint, so a confirm hint has no state to be shown in. */
     if (s.confirm) return { t: ' ' + s.confirm.prompt, a: 't' };
+    if (s.recording) return { t: ' Recording voice note · Enter stop · Esc cancel', a: 't' };
     if (s.focus === 'forward' && s.fwd) return { t: HINT.forward, a: 'd' };
     if (s.focus === 'contacts' && s.contacts) return { t: HINT.contacts, a: 'd' };
     if (s.focus === 'archived') return { t: HINT.archived, a: 'd' };
@@ -3509,6 +3554,17 @@
       { name: 'Esc cancels: failed, and o retries', keys: ':attach ~/Pictures/vacation.jpg<CR>y<wait><Esc>' },
       { name: 'Failed: the reason, and o retries', keys: ':attach !report.pdf<CR>y<wait><wait>' },
       { name: 'o retries: the upload starts again', keys: ':attach !report.pdf<CR>y<wait><wait>o' },
+      { name: 'Attachment options on the status line', keys: ':attach ' },
+      { name: 'Caption replaces the file placeholder', keys: ':attach report.pdf --caption "First draft"<CR>y<wait><wait><wait>' },
+      { name: 'Album confirmation counts the images', keys: ':attach --album "first take.png" last.jpg<CR>' },
+      { name: 'One placeholder for a captioned album', keys: ':attach --album "first take.png" last.jpg --caption "Before and after"<CR>y' },
+      { name: 'Settled album shows every image', keys: ':attach --album a.jpg b.jpg --caption "Before and after"<CR>y<wait><wait><wait>' },
+      { name: 'Mixed album refused', keys: 'k:attach --album photo.jpg report.pdf<CR>' },
+      { name: 'Ask before recording', keys: ':attach --voice<CR>' },
+      { name: 'Recording takes the status line', keys: ':attach --voice<CR>y' },
+      { name: 'Enter stops and asks before sending', keys: ':attach --voice<CR>y<CR>' },
+      { name: 'Esc discards the recording', keys: 'k:attach --voice<CR>y<Esc>' },
+      { name: 'Voice note uploading', keys: ':attach --voice<CR>y<CR>y<wait>' },
       { name: ':open on a text message is refused', keys: 'kkkkkkk:open<CR>' },
       { name: ':open on a photo says where it is going', keys: 'kkkkkkkk:open<CR>' },
       { name: ':save copies the photo to the reader\'s path', keys: 'kkkkkkkk:save ~/Pictures/scan.png<CR>' }] },
