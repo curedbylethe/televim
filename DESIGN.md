@@ -1625,7 +1625,9 @@ contain spaces, as in `:attach --album "first take.png" last.jpg`. One question
 covers the whole album. One placeholder shows progress for the album. When the upload settles, each item gets its own message.
 Only the first carries the caption.
 
-`:attach --voice` asks before recording. Press `y` to start. While recording,
+`:attach --voice` refuses to start during an upload. If the send queue becomes
+busy after recording, the send question stays open so the note can still be sent.
+Otherwise, `:attach --voice` asks before recording. Press `y` to start. While recording,
 `Esc` discards the note and `Enter` stops recording and asks whether to send.
 Only a second `y` creates an outgoing row. The design model simulates these
 steps without using a microphone.

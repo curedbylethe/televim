@@ -9478,6 +9478,30 @@ fn attach_limits_captions_by_character_count() {
 }
 
 #[test]
+fn attach_voice_waits_for_a_busy_send_without_losing_the_note() {
+    let mut app = App::mock();
+    app.begin_send(-42);
+    run_command_line(&mut app, "attach --voice");
+    assert_eq!(app.recording_chat(), None);
+    assert_eq!(app.status_text(), "a message is already on its way");
+    assert_eq!(app.take_action(), None);
+    app.end_send(-42);
+
+    run_command_line(&mut app, "attach --voice");
+    key(&mut app, 'y');
+    app.take_recording_action();
+    app.handle_key(press(KeyCode::Enter));
+    app.take_recording_action();
+    app.begin_send(-42);
+    key(&mut app, 'y');
+    assert_eq!(app.recording_chat(), Some(MOCK_CHAT));
+    assert_eq!(app.take_action(), None);
+    app.end_send(-42);
+    key(&mut app, 'y');
+    assert!(matches!(app.take_action(), Some(Action::SendVoice { .. })));
+}
+
+#[test]
 fn attach_voice_needs_consent_then_stop_then_confirmation() {
     let mut app = App::mock();
     key(&mut app, ':');

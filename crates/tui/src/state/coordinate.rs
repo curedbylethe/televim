@@ -1490,13 +1490,12 @@ pub(crate) fn handle_confirm(
                 Some(ConfirmKind::SendVoice { chat_id }) => {
                     let chat_id = *chat_id;
                     if conversation.sending.is_some() {
-                        queue_action(outbox, ui, Action::CancelRecording);
-                        ui.flash("a message is already on its way");
-                    } else {
-                        let temp_id = conversation.queue_media_send(MediaKind::Voice, None);
-                        conversation.begin_send(temp_id);
-                        queue_action(outbox, ui, Action::SendVoice { chat_id, temp_id });
+                        // Keep the note and confirmation available until the send gate opens.
+                        return false;
                     }
+                    let temp_id = conversation.queue_media_send(MediaKind::Voice, None);
+                    conversation.begin_send(temp_id);
+                    queue_action(outbox, ui, Action::SendVoice { chat_id, temp_id });
                 }
                 Some(ConfirmKind::Attach {
                     chat_id,
@@ -3696,6 +3695,8 @@ pub(crate) fn run_command(
                 ui.set_status(ATTACH_USAGE.to_owned());
             } else if !conversation.has_conversation() {
                 ui.flash(ATTACH_NEEDS_CONVERSATION);
+            } else if path == "--voice" && conversation.sending.is_some() {
+                ui.flash("a message is already on its way");
             } else {
                 match parse_attachment(conversation.conversation.window.chat_id, path) {
                     Ok(prompt) => {

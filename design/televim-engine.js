@@ -1482,6 +1482,7 @@
       c.msgs.push(m); c.cur = c.msgs.length - 1; s.vis = null;
     }
     if (arg === '--voice') {
+      if (liveUpload(s)) return refuse(s, 'a message is already on its way');
       ask(s, 'record voice note? (y/n)', (x) => { x.recording = () => send('Voice'); });
       return;
     }
